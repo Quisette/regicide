@@ -205,3 +205,17 @@ test "refutation: Qxd5 is refuted for one pawn and a held claim has no refutatio
         _ => { assert false },
     }
 }
+
+test "threat: the side that just moved would win the queen for a rook if it moved again" {
+    let t = regicide.core.board.Tables.new()
+    let fen = "3qk3/8/8/8/8/8/8/3RK3 b - - 0 1"
+    let b = regicide.core.board.Board.from_fen(fen, t)?
+    match prove_threat(b, t, fen, 2, DEFAULT_NODE_CAP) {
+        CertOutcome.Certified { json, value } => {
+            assert value == CertValue.Pawns { v: 3 }
+            assert json.contains("\"head\":\"threat_if_moved_again\"")
+            assert json.contains("\"null_board\":\"3qk3/8/8/8/8/8/8/3RK3 w - - 1 2\"")
+        },
+        _ => { assert false },
+    }
+}

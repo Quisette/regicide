@@ -688,6 +688,50 @@ priv fn dispatch_line(
         }
         return false
     }
+    if cmd == "threat" {
+        wait_worker_idle(mut worker_busy, stop_flag, done_ch, true)
+        if !position_valid {
+            let _ = write_out_line("ecep_error invalid_position\n")
+            return false
+        }
+        // threat <horizon> [nodes <cap>]
+        let horizon: Option<u64> = if tokens.len() == 2 || tokens.len() == 4 { parse_u64_opt(tokens[1]) } else { .None }
+        let node_cap: Option<u64> = if tokens.len() == 4 {
+            if tokens[2] == "nodes" { parse_u64_opt(tokens[3]) } else { .None }
+        } else {
+            .Some(regicide.core.certificate.DEFAULT_NODE_CAP)
+        }
+        let .Some(h) = horizon else {
+            let _ = write_out_line("ecep_error invalid_arguments\n")
+            return false
+        }
+        let .Some(cap) = node_cap else {
+            let _ = write_out_line("ecep_error invalid_arguments\n")
+            return false
+        }
+        if cap < 1 {
+            let _ = write_out_line("ecep_error invalid_arguments\n")
+            return false
+        }
+        let out = std.bytes.Bytes.with_capacity(256)
+        match regicide.core.certificate.prove_threat(board, tables, position_fen, h, cap) {
+            regicide.core.certificate.CertOutcome.Certified { json, .. } => {
+                out.push_str("ecep_certificate ")
+                out.push_str(json)
+            },
+            regicide.core.certificate.CertOutcome.NoCertificate { reason } => {
+                out.push_str("ecep_no_certificate ")
+                out.push_str(reason)
+            },
+            regicide.core.certificate.CertOutcome.Error { reason } => {
+                out.push_str("ecep_error ")
+                out.push_str(reason)
+            },
+        }
+        out.push_byte('\n')
+        let _ = write_out_line(std.bytes.Bytes.into_str(move out) ?? "ecep_error format_failed\n")
+        return false
+    }
     if cmd == "refute" {
         wait_worker_idle(mut worker_busy, stop_flag, done_ch, true)
         if !position_valid {
