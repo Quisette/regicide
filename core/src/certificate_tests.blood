@@ -182,3 +182,26 @@ test "certificate canonical JSON key order, sorted O-nodes, and exact SHA-256 ce
         _ => { assert false },
     }
 }
+
+test "refutation: Qxd5 is refuted for one pawn and a held claim has no refutation" {
+    let t = regicide.core.board.Tables.new()
+    let fen = "4k3/8/4p3/3p4/8/8/8/3QK3 w - - 0 1"
+    let b = regicide.core.board.Board.from_fen(fen, t)?
+    match prove_refutation(b, t, fen, "d1d5", 2, CertValue.Pawns { v: 1 }, DEFAULT_REFUTE_NODE_CAP) {
+        RefuteOutcome.Refuted { json } => {
+            assert json.contains("\"quantifier\":\"some_reply\"")
+            assert json.contains("\"o1\":[\"e6d5\"")
+        },
+        _ => { assert false },
+    }
+    match prove_refutation(b, t, fen, "d1d5", 4, CertValue.Pawns { v: 1 }, 1) {
+        RefuteOutcome.NoRefutation { reason } => { assert reason == "cap_reached" },
+        _ => { assert false },
+    }
+    let win = "3rk3/8/8/3q4/8/8/8/3RK3 w - - 0 1"
+    let bw = regicide.core.board.Board.from_fen(win, t)?
+    match prove_refutation(bw, t, win, "d1d5", 2, CertValue.Pawns { v: 3 }, DEFAULT_REFUTE_NODE_CAP) {
+        RefuteOutcome.NoRefutation { reason } => { assert reason == "holds" },
+        _ => { assert false },
+    }
+}

@@ -388,6 +388,63 @@ pub fn parse_certificate(tokens: [str]) -> CertParseResult {
     }
 }
 
+/// Parsed `refute <move> <horizon> <value> [nodes <cap>]` command arguments.
+pub enum RefuteParseResult {
+    Ok {
+        move_uci: str
+        horizon: u64
+        value: regicide.core.certificate.CertValue
+        node_cap: u64
+    }
+    InvalidArguments
+    InvalidHorizon
+    InvalidValue
+}
+
+/// Strictly parse `refute <move> <horizon> <value> [nodes <cap>]`.
+pub fn parse_refute(tokens: [str]) -> RefuteParseResult {
+    if tokens.len() != 4 && tokens.len() != 6 {
+        return RefuteParseResult.InvalidArguments
+    }
+    let node_cap: u64 = if tokens.len() == 6 {
+        if tokens[4] != "nodes" {
+            return RefuteParseResult.InvalidArguments
+        }
+        let .Some(cap) = parse_u64_opt(tokens[5]) else {
+            return RefuteParseResult.InvalidArguments
+        }
+        if cap < 1 {
+            return RefuteParseResult.InvalidArguments
+        }
+        cap
+    } else {
+        regicide.core.certificate.DEFAULT_REFUTE_NODE_CAP
+    }
+    let .Some(horizon) = parse_u64_opt(tokens[2]) else {
+        return RefuteParseResult.InvalidHorizon
+    }
+    if !regicide.core.certificate.is_valid_horizon(horizon) {
+        return RefuteParseResult.InvalidHorizon
+    }
+    let value = if tokens[3] == "mate" {
+        regicide.core.certificate.CertValue.Mate
+    } else {
+        let .Some(v) = parse_u64_opt(tokens[3]) else {
+            return RefuteParseResult.InvalidValue
+        }
+        if v < regicide.core.certificate.MIN_VALUE.to_u64() || v > regicide.core.certificate.MAX_VALUE.to_u64() {
+            return RefuteParseResult.InvalidValue
+        }
+        regicide.core.certificate.CertValue.Pawns { v: v.to_i32() }
+    }
+    RefuteParseResult.Ok {
+        move_uci: tokens[1].clone(),
+        horizon,
+        value,
+        node_cap,
+    }
+}
+
 priv fn wait_worker_idle(
     mut worker_busy: bool,
     stop_flag: std.sync.Atomic<bool>,
@@ -620,6 +677,53 @@ priv fn dispatch_line(
                         let _ = write_out_line(std.bytes.Bytes.into_str(move out) ?? "ecep_no_certificate none\n")
                     },
                     regicide.core.certificate.CertOutcome.Error { reason } => {
+                        let out = std.bytes.Bytes.with_capacity(64)
+                        out.push_str("ecep_error ")
+                        out.push_str(reason)
+                        out.push_byte('\n')
+                        let _ = write_out_line(std.bytes.Bytes.into_str(move out) ?? "ecep_error unknown\n")
+                    },
+                }
+            },
+        }
+        return false
+    }
+    if cmd == "refute" {
+        wait_worker_idle(mut worker_busy, stop_flag, done_ch, true)
+        if !position_valid {
+            let _ = write_out_line("ecep_error invalid_position\n")
+            return false
+        }
+        match parse_refute(tokens) {
+            RefuteParseResult.InvalidArguments => {
+                let _ = write_out_line("ecep_error invalid_arguments\n")
+            },
+            RefuteParseResult.InvalidHorizon => {
+                let _ = write_out_line("ecep_error invalid_horizon\n")
+            },
+            RefuteParseResult.InvalidValue => {
+                let _ = write_out_line("ecep_error invalid_value\n")
+            },
+            RefuteParseResult.Ok { move_uci, horizon, value, node_cap } => {
+                let outcome = regicide.core.certificate.prove_refutation(
+                    board, tables, position_fen, move_uci, horizon, value, node_cap
+                )
+                match outcome {
+                    regicide.core.certificate.RefuteOutcome.Refuted { json } => {
+                        let out = std.bytes.Bytes.with_capacity(json.len() + 32)
+                        out.push_str("ecep_refutation ")
+                        out.push_str(json)
+                        out.push_byte('\n')
+                        let _ = write_out_line(std.bytes.Bytes.into_str(move out) ?? "ecep_error format_failed\n")
+                    },
+                    regicide.core.certificate.RefuteOutcome.NoRefutation { reason } => {
+                        let out = std.bytes.Bytes.with_capacity(64)
+                        out.push_str("ecep_no_refutation ")
+                        out.push_str(reason)
+                        out.push_byte('\n')
+                        let _ = write_out_line(std.bytes.Bytes.into_str(move out) ?? "ecep_no_refutation holds\n")
+                    },
+                    regicide.core.certificate.RefuteOutcome.Error { reason } => {
                         let out = std.bytes.Bytes.with_capacity(64)
                         out.push_str("ecep_error ")
                         out.push_str(reason)
