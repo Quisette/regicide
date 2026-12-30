@@ -1,0 +1,890 @@
+namespace regicide.core.witness
+
+/// Game-agnostic ECEP zero-trust Witness Tree schema identifier.
+pub const SCHEMA_VERSION: str = "ecep-witness-v1"
+pub const GAME_NAME: str = "chess"
+pub const DEFAULT_NODE_CAP: u64 = 50000
+pub const MIN_DEPTH: u32 = 1
+pub const MAX_DEPTH: u32 = 8
+pub const MATERIAL_GAIN_THRESHOLD_CP: i32 = 100
+
+/// Exact standard chess piece values for deterministic zero-trust verification (P=100, N=300, B=300, R=500, Q=900).
+const STD_PIECE_VAL: [i32; 7] = [100, 300, 300, 500, 900, 0, 0]
+
+/// Supported witness claim classifications.
+@derive(Copy, Eq, Show)
+pub enum ClaimType {
+    ForcedMate
+    TacticalMaterialGain
+    TacticalThreat
+    NoForcedWitness
+}
+
+/// Kind of node in the AND/OR witness tree.
+@derive(Copy, Eq, Show)
+pub enum NodeKind {
+    Exists
+    Forall
+    Leaf
+}
+
+/// Single node in the flattened arena representation of a Witness Tree.
+pub struct WitnessNode {
+    pub kind: NodeKind
+    pub mv: u32
+    pub position: str
+    pub legal_reply_count: u64
+    pub facts: Vec<str>
+    pub children: Vec<u64>
+}
+
+/// Complete Witness Tree stored in a flat arena with an explicit root index.
+pub struct WitnessTree {
+    pub nodes: Vec<WitnessNode>
+    pub root_idx: u64
+}
+
+/// Counterfactual foil check result (`null_move` or `runner_up`).
+pub struct FoilResult {
+    pub kind: str
+    pub applicable: bool
+    pub mv_uci: Option<str>
+    pub claim_holds: bool
+    pub reason: str
+}
+
+/// Full result of a `witness <move> <depth> [nodes <node_cap>]` query.
+pub struct WitnessResult {
+    pub position: str
+    pub move_uci: str
+    pub error: Option<str>
+    pub horizon: u32
+    pub node_cap: u64
+    pub claim_type: ClaimType
+    pub proven: bool
+    pub tree: Option<WitnessTree>
+    pub foils: Vec<FoilResult>
+    pub nodes_searched: u64
+    pub truncated: bool
+}
+
+@derive(Copy)
+priv struct SearchCtx {
+    pub prover: u8
+    pub root_material: i32
+    pub claim: ClaimType
+    pub node_cap: u64
+    pub nodes: u64
+    pub truncated: bool
+}
+
+/// Clamp requested horizon depth to `[MIN_DEPTH, MAX_DEPTH]`.
+pub fn clamp_depth(depth: u64) -> u32 {
+    if depth < MIN_DEPTH.to_u64() {
+        MIN_DEPTH
+    } else if depth > MAX_DEPTH.to_u64() {
+        MAX_DEPTH
+    } else {
+        depth.to_u32()
+    }
+}
+
+/// Clamp requested node cap to a safe non-zero range.
+pub fn clamp_node_cap(cap: u64) -> u64 {
+    if cap < 1 {
+        1
+    } else if cap > 5_000_000 {
+        5_000_000
+    } else {
+        cap
+    }
+}
+
+/// Convert `ClaimType` to its canonical ECEP schema string.
+pub fn claim_type_str(c: ClaimType) -> str {
+    match c {
+        ClaimType.ForcedMate => "forced_mate",
+        ClaimType.TacticalMaterialGain => "tactical_material_gain",
+        ClaimType.TacticalThreat => "tactical_threat",
+        ClaimType.NoForcedWitness => "no_forced_witness",
+    }
+}
+
+/// Convert `NodeKind` to its canonical ECEP schema string.
+pub fn node_kind_str(k: NodeKind) -> str {
+    match k {
+        NodeKind.Exists => "exists",
+        NodeKind.Forall => "forall",
+        NodeKind.Leaf => "leaf",
+    }
+}
+
+/// Exact standard material balance in centipawns from `perspective`'s point of view (P=100, N=300, B=300, R=500, Q=900).
+pub fn standard_material_balance(b: regicide.core.board.Board, perspective: u8) -> i32 {
+    let us = perspective.to_u64() * 6
+    let them = regicide.core.types.flip_color(perspective).to_u64() * 6
+    let score: i32 = 0
+    for pt in 0..5 {
+        let us_cnt = b.pieces[us + pt].popcount().to_i32()
+        let them_cnt = b.pieces[them + pt].popcount().to_i32()
+        score += (us_cnt - them_cnt) * STD_PIECE_VAL[pt]
+    }
+    score
+}
+
+/// Score and insertion-sort moves in-place so forcing captures/promotions come first.
+priv fn order_moves(b: regicide.core.board.Board, mut list: regicide.core.types.MoveList) {
+    let n = list.count
+    if n <= 1 {
+        return
+    }
+    let scores: [i32; 256] = [0; 256]
+    for i in 0..n {
+        let mv = list.moves[i]
+        let sc: i32 = 0
+        if regicide.core.types.move_is_promo(mv) {
+            let ppt = regicide.core.types.move_promo_pt(mv).to_u64()
+            sc += 10000 + STD_PIECE_VAL[ppt]
+        }
+        if regicide.core.types.move_is_capture(mv) {
+            let flags = regicide.core.types.move_flags(mv)
+            let victim_val: i32 = if flags == regicide.core.types.FLAG_EP_CAPTURE {
+                STD_PIECE_VAL[0]
+            } else {
+                let to = regicide.core.types.move_to(mv)
+                let cap_p = b.mailbox[to.to_u64()]
+                if cap_p < 12 {
+                    STD_PIECE_VAL[regicide.core.types.piece_type(cap_p).to_u64()]
+                } else {
+                    0
+                }
+            }
+            let from = regicide.core.types.move_from(mv)
+            let att_p = b.mailbox[from.to_u64()]
+            let att_val: i32 = if att_p < 12 {
+                STD_PIECE_VAL[regicide.core.types.piece_type(att_p).to_u64()]
+            } else {
+                0
+            }
+            sc += 5000 + victim_val * 10 - att_val
+        }
+        scores[i] = sc
+    }
+
+    for i in 1..n {
+        let key_mv = list.moves[i]
+        let key_sc = scores[i]
+        let j = i
+        while j > 0 && scores[j - 1] < key_sc {
+            list.moves[j] = list.moves[j - 1]
+            scores[j] = scores[j - 1]
+            j -= 1
+        }
+        list.moves[j] = key_mv
+        scores[j] = key_sc
+    }
+}
+
+priv fn format_material_delta_fact(delta: i32) -> str {
+    let buf = std.bytes.Bytes.with_capacity(32)
+    buf.push_str("material_delta_cp:")
+    buf.push_i64(delta.to_i64())
+    std.bytes.Bytes.into_str(move buf) ?? "material_delta_cp:0"
+}
+
+priv fn format_capture_fact(sq: u8) -> str {
+    let buf = std.bytes.Bytes.with_capacity(16)
+    buf.push_str("capture:")
+    buf.push_str(regicide.core.types.sq_to_str(sq))
+    std.bytes.Bytes.into_str(move buf) ?? "capture:-"
+}
+
+priv fn build_leaf_facts(
+    b: regicide.core.board.Board,
+    incoming_mv: u32,
+    legal_reply_count: u64,
+    in_check: bool,
+    prover: u8,
+    root_material: i32
+) -> Vec<str> {
+    let facts: Vec<str> = Vec.with_capacity(4)
+    if legal_reply_count == 0 {
+        if in_check {
+            facts.push("checkmate")
+        } else {
+            facts.push("stalemate")
+        }
+    } else if in_check {
+        facts.push("check")
+    }
+    let delta = standard_material_balance(b, prover) - root_material
+    facts.push(format_material_delta_fact(delta))
+    if incoming_mv != regicide.core.types.MOVE_NONE && regicide.core.types.move_is_capture(incoming_mv) {
+        facts.push(format_capture_fact(regicide.core.types.move_to(incoming_mv)))
+    }
+    facts
+}
+
+/// Opponent-to-move (`forall`) proof node: ALL legal replies must fail to refute the claim.
+priv fn prove_forall(
+    mut b: regicide.core.board.Board,
+    t: regicide.core.board.Tables,
+    incoming_mv: u32,
+    remaining: u32,
+    mut ctx: SearchCtx,
+    mut nodes: Vec<WitnessNode>,
+    record_tree: bool
+) -> Option<u64> {
+    if ctx.nodes >= ctx.node_cap {
+        ctx.truncated = true
+        return .None
+    }
+    ctx.nodes += 1
+
+    let list = regicide.core.types.MoveList.new()
+    regicide.core.movegen.gen_legal(b, t, mut list)
+    let in_check = b.in_check(t)
+
+    // Opponent has no legal moves: checkmate proves all claims; stalemate refutes them.
+    if list.count == 0 {
+        if in_check {
+            if !record_tree {
+                return .Some(0)
+            }
+            let idx = nodes.len()
+            nodes.push(WitnessNode {
+                kind: NodeKind.Leaf,
+                mv: incoming_mv,
+                position: b.to_fen(),
+                legal_reply_count: 0,
+                facts: build_leaf_facts(b, incoming_mv, 0, true, ctx.prover, ctx.root_material),
+                children: Vec.with_capacity(0),
+            })
+            return .Some(idx)
+        }
+        return .None
+    }
+
+    // Horizon exhausted with opponent still to move.
+    if remaining == 0 {
+        if ctx.claim == ClaimType.TacticalThreat {
+            let delta = standard_material_balance(b, ctx.prover) - ctx.root_material
+            if delta >= MATERIAL_GAIN_THRESHOLD_CP {
+                if !record_tree {
+                    return .Some(0)
+                }
+                let idx = nodes.len()
+                nodes.push(WitnessNode {
+                    kind: NodeKind.Leaf,
+                    mv: incoming_mv,
+                    position: b.to_fen(),
+                    legal_reply_count: list.count,
+                    facts: build_leaf_facts(b, incoming_mv, list.count, in_check, ctx.prover, ctx.root_material),
+                    children: Vec.with_capacity(0),
+                })
+                return .Some(idx)
+            }
+        }
+        return .None
+    }
+
+    // Fail-fast ordering: try opponent captures/promotions first to detect refutations immediately.
+    order_moves(b, mut list)
+    let saved_len = nodes.len()
+    let child_indices: Vec<u64> = if record_tree {
+        Vec.with_capacity(list.count)
+    } else {
+        Vec.with_capacity(0)
+    }
+
+    for i in 0..list.count {
+        let reply = list.moves[i]
+        b.make_move(t, reply)
+        let sub = prove_exists(mut b, t, reply, remaining - 1, mut ctx, mut nodes, record_tree)
+        b.unmake_move()
+        if sub is .Some(cidx) {
+            if record_tree {
+                child_indices.push(cidx)
+            }
+        } else {
+            if record_tree {
+                nodes.truncate(saved_len)
+            }
+            return .None
+        }
+    }
+
+    if !record_tree {
+        return .Some(0)
+    }
+    let idx = nodes.len()
+    nodes.push(WitnessNode {
+        kind: NodeKind.Forall,
+        mv: incoming_mv,
+        position: b.to_fen(),
+        legal_reply_count: list.count,
+        facts: Vec.with_capacity(0),
+        children: child_indices,
+    })
+    .Some(idx)
+}
+
+/// Prover-to-move (`exists`) proof node: at least ONE legal move must prove the claim.
+priv fn prove_exists(
+    mut b: regicide.core.board.Board,
+    t: regicide.core.board.Tables,
+    incoming_mv: u32,
+    remaining: u32,
+    mut ctx: SearchCtx,
+    mut nodes: Vec<WitnessNode>,
+    record_tree: bool
+) -> Option<u64> {
+    if ctx.nodes >= ctx.node_cap {
+        ctx.truncated = true
+        return .None
+    }
+    ctx.nodes += 1
+
+    let list = regicide.core.types.MoveList.new()
+    regicide.core.movegen.gen_legal(b, t, mut list)
+    if list.count == 0 {
+        // Prover is checkmated or stalemated.
+        return .None
+    }
+    let in_check = b.in_check(t)
+
+    // Prover-to-move leaf cutoff for tactical material gain: opponent just had a full `forall`
+    // reply turn and failed to restore material or mate/stalemate prover.
+    if ctx.claim == ClaimType.TacticalMaterialGain {
+        let delta = standard_material_balance(b, ctx.prover) - ctx.root_material
+        if delta >= MATERIAL_GAIN_THRESHOLD_CP {
+            if !record_tree {
+                return .Some(0)
+            }
+            let idx = nodes.len()
+            nodes.push(WitnessNode {
+                kind: NodeKind.Leaf,
+                mv: incoming_mv,
+                position: b.to_fen(),
+                legal_reply_count: list.count,
+                facts: build_leaf_facts(b, incoming_mv, list.count, in_check, ctx.prover, ctx.root_material),
+                children: Vec.with_capacity(0),
+            })
+            return .Some(idx)
+        }
+    }
+
+    if remaining == 0 {
+        return .None
+    }
+
+    order_moves(b, mut list)
+    for i in 0..list.count {
+        if ctx.truncated {
+            return .None
+        }
+        let mv = list.moves[i]
+        b.make_move(t, mv)
+
+        // Fast exact pruning at the last ply:
+        // - ForcedMate requires check on the final ply.
+        // - TacticalThreat requires either check (possible mate) or material delta >= threshold.
+        let skip = if remaining == 1 && ctx.claim == ClaimType.ForcedMate {
+            !b.in_check(t)
+        } else if remaining == 1 && ctx.claim == ClaimType.TacticalThreat {
+            let delta = standard_material_balance(b, ctx.prover) - ctx.root_material
+            delta < MATERIAL_GAIN_THRESHOLD_CP && !b.in_check(t)
+        } else {
+            false
+        }
+
+        let sub: Option<u64> = if skip {
+            .None
+        } else {
+            prove_forall(mut b, t, mv, remaining - 1, mut ctx, mut nodes, record_tree)
+        }
+        b.unmake_move()
+
+        if sub is .Some(cidx) {
+            if !record_tree {
+                return .Some(0)
+            }
+            let ch: Vec<u64> = Vec.with_capacity(1)
+            ch.push(cidx)
+            let idx = nodes.len()
+            nodes.push(WitnessNode {
+                kind: NodeKind.Exists,
+                mv: incoming_mv,
+                position: b.to_fen(),
+                legal_reply_count: list.count,
+                facts: Vec.with_capacity(0),
+                children: ch,
+            })
+            return .Some(idx)
+        }
+    }
+
+    .None
+}
+
+/// Attempt to prove a specific `claim` starting from an already-played root move (or null move),
+/// iteratively trying minimal depths up to `horizon` so shortest proofs are emitted first.
+priv fn try_prove_claim_after_root_action(
+    mut b: regicide.core.board.Board,
+    t: regicide.core.board.Tables,
+    root_mv: u32,
+    prover: u8,
+    root_material: i32,
+    claim: ClaimType,
+    horizon: u32,
+    node_cap: u64,
+    record_tree: bool
+) -> (Option<WitnessTree>, u64, bool) {
+    let total_nodes: u64 = 0
+    let any_truncated = false
+
+    let d: u32 = match claim {
+        ClaimType.ForcedMate => 1,
+        ClaimType.TacticalMaterialGain => 2,
+        ClaimType.TacticalThreat => 1,
+        ClaimType.NoForcedWitness => { return (.None, 0, false) },
+    }
+
+    while d <= horizon {
+        if total_nodes >= node_cap {
+            any_truncated = true
+            break
+        }
+        let ctx = SearchCtx {
+            prover,
+            root_material,
+            claim,
+            node_cap: node_cap - total_nodes,
+            nodes: 0,
+            truncated: false,
+        }
+        let nodes: Vec<WitnessNode> = if record_tree {
+            Vec.with_capacity(64)
+        } else {
+            Vec.with_capacity(0)
+        }
+        let root_opt = prove_forall(mut b, t, root_mv, d - 1, mut ctx, mut nodes, record_tree)
+        total_nodes += ctx.nodes
+        if ctx.truncated {
+            any_truncated = true
+        }
+        if root_opt is .Some(ridx) && !ctx.truncated {
+            return (.Some(WitnessTree { nodes, root_idx: ridx }), total_nodes, false)
+        }
+        if ctx.truncated {
+            break
+        }
+        d += 2
+    }
+
+    (.None, total_nodes, any_truncated)
+}
+
+/// Deterministically select the strongest alternative legal move != `exclude_mv` using a fast
+/// 2-ply classical alpha-beta lookahead (no NNUE or TT dependency).
+priv fn select_runner_up(
+    mut b: regicide.core.board.Board,
+    t: regicide.core.board.Tables,
+    exclude_mv: u32
+) -> Option<u32> {
+    let list = regicide.core.types.MoveList.new()
+    regicide.core.movegen.gen_legal(b, t, mut list)
+    if list.count < 2 {
+        return .None
+    }
+    order_moves(b, mut list)
+
+    let best_mv = regicide.core.types.MOVE_NONE
+    let best_score: i32 = -regicide.core.types.SCORE_INF
+
+    for i in 0..list.count {
+        let mv = list.moves[i]
+        if mv == exclude_mv {
+            continue
+        }
+        b.make_move(t, mv)
+        let opp_list = regicide.core.types.MoveList.new()
+        regicide.core.movegen.gen_legal(b, t, mut opp_list)
+        let sc: i32 = if opp_list.count == 0 {
+            if b.in_check(t) {
+                regicide.core.types.SCORE_MATE - 1
+            } else {
+                0
+            }
+        } else {
+            order_moves(b, mut opp_list)
+            let worst_for_prover: i32 = regicide.core.types.SCORE_INF
+            for j in 0..opp_list.count {
+                let r = opp_list.moves[j]
+                b.make_move(t, r)
+                let reply_sc: i32 = if b.in_check(t) {
+                    let p_list = regicide.core.types.MoveList.new()
+                    regicide.core.movegen.gen_legal(b, t, mut p_list)
+                    if p_list.count == 0 {
+                        -(regicide.core.types.SCORE_MATE - 2)
+                    } else {
+                        regicide.core.eval.eval_classical(b, t)
+                    }
+                } else {
+                    regicide.core.eval.eval_classical(b, t)
+                }
+                b.unmake_move()
+                if reply_sc < worst_for_prover {
+                    worst_for_prover = reply_sc
+                    if worst_for_prover <= best_score {
+                        break
+                    }
+                }
+            }
+            worst_for_prover
+        }
+        b.unmake_move()
+
+        if best_mv == regicide.core.types.MOVE_NONE || sc > best_score {
+            best_score = sc
+            best_mv = mv
+        }
+    }
+
+    if best_mv == regicide.core.types.MOVE_NONE {
+        .None
+    } else {
+        .Some(best_mv)
+    }
+}
+
+/// Analyze `move_uci` from `board` up to `horizon` plies and `node_cap` nodes, producing a
+/// zero-trust verifiable Witness Tree and counterfactual foil checks (`null_move`, `runner_up`).
+/// Read-only with respect to the caller's board (operates on a clone).
+pub fn analyze_witness(
+    board: regicide.core.board.Board,
+    t: regicide.core.board.Tables,
+    move_uci: str,
+    depth: u64,
+    node_cap_raw: u64
+) -> WitnessResult {
+    let root_fen = board.to_fen()
+    let horizon = clamp_depth(depth)
+    let node_cap = clamp_node_cap(node_cap_raw)
+
+    let parsed = regicide.core.movegen.parse_uci_move(board, t, move_uci)
+    let .Some(mv) = parsed else {
+        return WitnessResult {
+            position: root_fen,
+            move_uci: move_uci.clone(),
+            error: .Some("illegal_move"),
+            horizon,
+            node_cap,
+            claim_type: ClaimType.NoForcedWitness,
+            proven: false,
+            tree: .None,
+            foils: Vec.with_capacity(0),
+            nodes_searched: 0,
+            truncated: false,
+        }
+    }
+
+    let b = board.clone()
+    let prover = b.side
+    let root_material = standard_material_balance(b, prover)
+    let canonical_mv = regicide.core.types.move_to_uci(mv)
+
+    let total_nodes: u64 = 0
+    let main_truncated = false
+    let found_claim = ClaimType.NoForcedWitness
+    let found_tree: Option<WitnessTree> = .None
+
+    b.make_move(t, mv)
+
+    // Priority 1: forced_mate
+    let (mate_tree, n_mate, tr_mate) = try_prove_claim_after_root_action(
+        mut b, t, mv, prover, root_material, ClaimType.ForcedMate, horizon, node_cap, true
+    )
+    total_nodes += n_mate
+    if tr_mate { main_truncated = true }
+    if mate_tree is .Some(tr) {
+        found_claim = ClaimType.ForcedMate
+        found_tree = .Some(tr)
+    }
+
+    // Priority 2: tactical_material_gain (requires horizon >= 2 so opponent replies are covered)
+    if found_tree is .None && horizon >= 2 && total_nodes < node_cap {
+        let (mat_tree, n_mat, tr_mat) = try_prove_claim_after_root_action(
+            mut b, t, mv, prover, root_material, ClaimType.TacticalMaterialGain, horizon, node_cap - total_nodes, true
+        )
+        total_nodes += n_mat
+        if tr_mat { main_truncated = true }
+        if mat_tree is .Some(tr) {
+            found_claim = ClaimType.TacticalMaterialGain
+            found_tree = .Some(tr)
+        }
+    }
+
+    // Priority 3: tactical_threat (odd-ply material gain when even-ply gain wasn't proven)
+    if found_tree is .None && total_nodes < node_cap {
+        let (thr_tree, n_thr, tr_thr) = try_prove_claim_after_root_action(
+            mut b, t, mv, prover, root_material, ClaimType.TacticalThreat, horizon, node_cap - total_nodes, true
+        )
+        total_nodes += n_thr
+        if tr_thr { main_truncated = true }
+        if thr_tree is .Some(tr) {
+            found_claim = ClaimType.TacticalThreat
+            found_tree = .Some(tr)
+        }
+    }
+
+    b.unmake_move()
+
+    let proven = found_tree is .Some(_)
+    if proven {
+        main_truncated = false
+    }
+
+    // Counterfactual foils: (1) null_move, (2) runner_up
+    let foils: Vec<FoilResult> = Vec.with_capacity(2)
+
+    // Foil 1: null_move
+    if b.in_check(t) {
+        foils.push(FoilResult {
+            kind: "null_move",
+            applicable: false,
+            mv_uci: .None,
+            claim_holds: false,
+            reason: "in_check",
+        })
+    } else if !proven {
+        foils.push(FoilResult {
+            kind: "null_move",
+            applicable: true,
+            mv_uci: .Some("0000"),
+            claim_holds: false,
+            reason: "no_claim_to_test",
+        })
+    } else {
+        b.make_null_move(t)
+        let (null_tr, n_null, tr_null) = try_prove_claim_after_root_action(
+            mut b, t, regicide.core.types.MOVE_NONE, prover, root_material, found_claim, horizon, node_cap, false
+        )
+        b.unmake_null_move()
+        total_nodes += n_null
+        let holds = null_tr is .Some(_)
+        let reason = if holds {
+            "claim_persists"
+        } else if tr_null {
+            "truncated"
+        } else {
+            "claim_vanished"
+        }
+        foils.push(FoilResult {
+            kind: "null_move",
+            applicable: true,
+            mv_uci: .Some("0000"),
+            claim_holds: holds,
+            reason,
+        })
+    }
+
+    // Foil 2: runner_up
+    let alt_opt = select_runner_up(mut b, t, mv)
+    if alt_opt is .Some(alt_mv) {
+        let alt_uci = regicide.core.types.move_to_uci(alt_mv)
+        if !proven {
+            foils.push(FoilResult {
+                kind: "runner_up",
+                applicable: true,
+                mv_uci: .Some(alt_uci),
+                claim_holds: false,
+                reason: "no_claim_to_test",
+            })
+        } else {
+            b.make_move(t, alt_mv)
+            let (alt_tr, n_alt, tr_alt) = try_prove_claim_after_root_action(
+                mut b, t, alt_mv, prover, root_material, found_claim, horizon, node_cap, false
+            )
+            b.unmake_move()
+            total_nodes += n_alt
+            let holds = alt_tr is .Some(_)
+            let reason = if holds {
+                "claim_persists"
+            } else if tr_alt {
+                "truncated"
+            } else {
+                "claim_vanished"
+            }
+            foils.push(FoilResult {
+                kind: "runner_up",
+                applicable: true,
+                mv_uci: .Some(alt_uci),
+                claim_holds: holds,
+                reason,
+            })
+        }
+    } else {
+        foils.push(FoilResult {
+            kind: "runner_up",
+            applicable: false,
+            mv_uci: .None,
+            claim_holds: false,
+            reason: "only_legal_move",
+        })
+    }
+
+    WitnessResult {
+        position: root_fen,
+        move_uci: canonical_mv,
+        error: .None,
+        horizon,
+        node_cap,
+        claim_type: found_claim,
+        proven,
+        tree: found_tree,
+        foils,
+        nodes_searched: total_nodes,
+        truncated: main_truncated,
+    }
+}
+
+priv fn push_hex_digit(mut out: std.bytes.Bytes, v: u8) {
+    let d = v & 15
+    if d < 10 {
+        out.push_byte('0' + d)
+    } else {
+        out.push_byte('a' + (d - 10))
+    }
+}
+
+/// Write a properly escaped JSON string literal (including surrounding quotes).
+priv fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte('"')
+    let raw: [u8] = s
+    for i in 0..raw.len() {
+        let c = raw[i]
+        if c == '"' {
+            out.push_str("\\\"")
+        } else if c == '\\' {
+            out.push_str("\\\\")
+        } else if c == '\n' {
+            out.push_str("\\n")
+        } else if c == '\r' {
+            out.push_str("\\r")
+        } else if c == '\t' {
+            out.push_str("\\t")
+        } else if c < 32 {
+            out.push_str("\\u00")
+            push_hex_digit(mut out, c >> 4)
+            push_hex_digit(mut out, c & 15)
+        } else {
+            out.push_byte(c)
+        }
+    }
+    out.push_byte('"')
+}
+
+priv fn push_json_bool(mut out: std.bytes.Bytes, v: bool) {
+    if v {
+        out.push_str("true")
+    } else {
+        out.push_str("false")
+    }
+}
+
+priv fn push_witness_node_json(tree: WitnessTree, idx: u64, mut out: std.bytes.Bytes) {
+    let node = tree.nodes[idx]
+    out.push_str("{\"kind\":")
+    push_json_str(mut out, node_kind_str(node.kind))
+    out.push_str(",\"move\":")
+    if node.mv == regicide.core.types.MOVE_NONE {
+        out.push_str("null")
+    } else {
+        push_json_str(mut out, regicide.core.types.move_to_uci(node.mv))
+    }
+    out.push_str(",\"position\":")
+    push_json_str(mut out, node.position)
+    out.push_str(",\"legal_reply_count\":")
+    out.push_u64(node.legal_reply_count)
+    out.push_str(",\"facts\":[")
+    for i in 0..node.facts.len() {
+        if i > 0 { out.push_byte(',') }
+        push_json_str(mut out, node.facts[i])
+    }
+    out.push_str("],\"children\":[")
+    for i in 0..node.children.len() {
+        if i > 0 { out.push_byte(',') }
+        push_witness_node_json(tree, node.children[i], mut out)
+    }
+    out.push_str("]}")
+}
+
+/// Serialize a `WitnessResult` to a single-line JSON string conforming to `ecep-witness-v1`.
+pub fn format_witness_json(res: WitnessResult) -> str {
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("{\"schema_version\":")
+    push_json_str(mut out, SCHEMA_VERSION)
+    out.push_str(",\"game\":")
+    push_json_str(mut out, GAME_NAME)
+    out.push_str(",\"position\":")
+    push_json_str(mut out, res.position)
+    out.push_str(",\"move\":")
+    push_json_str(mut out, res.move_uci)
+
+    if res.error is .Some(err_msg) {
+        out.push_str(",\"error\":")
+        push_json_str(mut out, err_msg)
+        out.push_byte('}')
+        return std.bytes.Bytes.into_str(move out) ?? "{}"
+    }
+
+    out.push_str(",\"horizon\":")
+    out.push_u64(res.horizon.to_u64())
+    out.push_str(",\"node_cap\":")
+    out.push_u64(res.node_cap)
+    out.push_str(",\"claim_type\":")
+    push_json_str(mut out, claim_type_str(res.claim_type))
+    out.push_str(",\"proven\":")
+    push_json_bool(mut out, res.proven)
+    out.push_str(",\"tree\":")
+    if res.tree is .Some(tr) {
+        push_witness_node_json(tr, tr.root_idx, mut out)
+    } else {
+        out.push_str("null")
+    }
+
+    out.push_str(",\"foils\":[")
+    for i in 0..res.foils.len() {
+        if i > 0 { out.push_byte(',') }
+        let f = res.foils[i]
+        out.push_str("{\"kind\":")
+        push_json_str(mut out, f.kind)
+        out.push_str(",\"applicable\":")
+        push_json_bool(mut out, f.applicable)
+        out.push_str(",\"move\":")
+        if f.mv_uci is .Some(u) {
+            push_json_str(mut out, u)
+        } else {
+            out.push_str("null")
+        }
+        out.push_str(",\"claim_holds\":")
+        push_json_bool(mut out, f.claim_holds)
+        out.push_str(",\"reason\":")
+        push_json_str(mut out, f.reason)
+        out.push_byte('}')
+    }
+    out.push_str("],\"meta\":{\"engine\":")
+    let eng_buf = std.bytes.Bytes.with_capacity(32)
+    eng_buf.push_str("Regicide ")
+    eng_buf.push_str(regicide.core.version())
+    let eng_name = std.bytes.Bytes.into_str(move eng_buf) ?? "Regicide 0.2.0"
+    push_json_str(mut out, eng_name)
+    out.push_str(",\"nodes_searched\":")
+    out.push_u64(res.nodes_searched)
+    out.push_str(",\"truncated\":")
+    push_json_bool(mut out, res.truncated)
+    out.push_str("}}")
+
+    std.bytes.Bytes.into_str(move out) ?? "{}"
+}

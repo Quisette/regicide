@@ -335,6 +335,29 @@ pub fn parse_go(
     (lim, smoves)
 }
 
+/// Parse a `witness <move> <depth> [nodes <node_cap>]` command.
+pub fn parse_witness(tokens: [str]) -> (str, u64, u64) {
+    let move_uci = if tokens.len() >= 2 { tokens[1].clone() } else { "" }
+    let depth: u64 = if tokens.len() >= 3 {
+        parse_u64_opt(tokens[2]) ?? 1
+    } else {
+        1
+    }
+    let node_cap: u64 = regicide.core.witness.DEFAULT_NODE_CAP
+    let i: u64 = 3
+    while i < tokens.len() {
+        if tokens[i] == "nodes" && i + 1 < tokens.len() {
+            if parse_u64_opt(tokens[i + 1]) is .Some(n) {
+                node_cap = n
+            }
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+    (move_uci, depth, node_cap)
+}
+
 priv fn wait_worker_idle(
     mut worker_busy: bool,
     stop_flag: std.sync.Atomic<bool>,
@@ -525,6 +548,18 @@ priv fn dispatch_line(
     }
     if cmd == "stop" {
         wait_worker_idle(mut worker_busy, stop_flag, done_ch, true)
+        return false
+    }
+    if cmd == "witness" {
+        wait_worker_idle(mut worker_busy, stop_flag, done_ch, true)
+        let (move_uci, depth, node_cap) = parse_witness(tokens)
+        let res = regicide.core.witness.analyze_witness(board, tables, move_uci, depth, node_cap)
+        let json = regicide.core.witness.format_witness_json(res)
+        let out = std.bytes.Bytes.with_capacity(1024)
+        out.push_str("ecep_witness ")
+        out.push_str(json)
+        out.push_str("\nwitness_done\n")
+        let _ = write_out_line(std.bytes.Bytes.into_str(move out) ?? "witness_done\n")
         return false
     }
     if cmd == "quit" {
