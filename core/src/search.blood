@@ -798,6 +798,22 @@ priv fn pick_best_move(mut moves: [u32; 256], mut scores: [i32; 256], idx: u64, 
 }
 
 @inline(always)
+priv fn clamp_static_eval(score: i32) -> i32 {
+    let hi = regicide.core.types.SCORE_MATE_BOUND - 100
+    if score > hi { hi } else if score < -hi { -hi } else { score }
+}
+
+@inline(never)
+priv fn is_rule50_checkmate(b: regicide.core.board.Board, t: regicide.core.board.Tables) -> bool {
+    if b.halfmove >= 100 && b.in_check(t) {
+        let tmp = regicide.core.types.MoveList.new()
+        regicide.core.movegen.gen_legal(b, t, mut tmp)
+        return tmp.count == 0
+    }
+    false
+}
+
+@inline(always)
 priv fn eval_pos(
     b: regicide.core.board.Board,
     t: regicide.core.board.Tables,
@@ -805,21 +821,26 @@ priv fn eval_pos(
     mut st: SearchState,
     ply: u64
 ) -> i32 {
-    if st.cfg.use_nnue {
+    let raw = if st.cfg.use_nnue {
         if net_opt is .Some(net) {
-            let raw = regicide.core.nnue.eval_nnue(net, b, mut st.nnue_stack, ply)
+            let nn = regicide.core.nnue.eval_nnue(net, b, mut st.nnue_stack, ply)
             if b.halfmove > 40 {
                 let rem = if b.halfmove >= 100 { 10 } else { 110 - b.halfmove.to_i32() }
-                return (raw * rem) / 110
+                (nn * rem) / 110
+            } else {
+                nn
             }
-            return raw
+        } else if st.cfg.use_classical_eval {
+            regicide.core.eval.eval_classical(b, t)
+        } else {
+            regicide.core.eval.eval_simple(b)
         }
-    }
-    if st.cfg.use_classical_eval {
+    } else if st.cfg.use_classical_eval {
         regicide.core.eval.eval_classical(b, t)
     } else {
         regicide.core.eval.eval_simple(b)
     }
+    clamp_static_eval(raw)
 }
 
 /// Quiescence search with lockless atomic TT probe/store, delta pruning, and SEE losing-capture pruning.
@@ -843,6 +864,9 @@ priv fn qsearch(
         return 0
     }
     if ply > 0 && b.is_search_draw(st.root_history_len) {
+        if is_rule50_checkmate(b, t) {
+            return -(regicide.core.types.SCORE_MATE - ply.to_i32())
+        }
         return 0
     }
     if ply >= regicide.core.types.MAX_PLY - 1 {
@@ -891,7 +915,7 @@ priv fn qsearch(
         }
         static_eval = raw_stand
         let stand_pat = apply_corrhist(b, st, raw_stand)
-        if tt_hit_flag {
+        if tt_hit_flag && safe_tt_cutoff {
             if tt_bound == regicide.core.tt.BOUND_EXACT
                 || (tt_bound == regicide.core.tt.BOUND_LOWER && tt_score > stand_pat)
                 || (tt_bound == regicide.core.tt.BOUND_UPPER && tt_score < stand_pat) {
@@ -1115,6 +1139,9 @@ priv fn pvs(
         return 0
     }
     if ply > 0 && b.is_search_draw(st.root_history_len) {
+        if is_rule50_checkmate(b, t) {
+            return -(regicide.core.types.SCORE_MATE - ply.to_i32())
+        }
         return 0
     }
     if ply >= regicide.core.types.MAX_PLY - 1 {
@@ -1197,7 +1224,7 @@ priv fn pvs(
         }
         corrected = apply_corrhist(b, st, raw_eval)
         eval = corrected
-        if tt_hit_flag {
+        if tt_hit_flag && safe_tt_cutoff {
             if tt_bound == regicide.core.tt.BOUND_EXACT
                 || (tt_bound == regicide.core.tt.BOUND_LOWER && tt_score > eval)
                 || (tt_bound == regicide.core.tt.BOUND_UPPER && tt_score < eval) {
@@ -1217,6 +1244,7 @@ priv fn pvs(
     if !is_singular_search {
         // 1. Reverse Futility Pruning (Depth-scaled improving margin)
         if st.cfg.use_rfp && !is_pv && !in_check && depth <= 8
+            && eval < regicide.core.types.SCORE_MATE_BOUND
             && beta > -regicide.core.types.SCORE_MATE_BOUND && beta < regicide.core.types.SCORE_MATE_BOUND {
             let rfp_margin = (if improving { 65 } else { 85 }) * depth.to_i32()
             if eval - rfp_margin >= beta {
@@ -1240,6 +1268,7 @@ priv fn pvs(
         // 3. Guarded Null Move Pruning (with non-pawn zugzwang protection, TT-upper guard & high-depth verification)
         if st.cfg.use_nmp && !is_pv && !in_check && can_null && depth >= 3
             && eval >= beta && beta > -regicide.core.types.SCORE_MATE_BOUND
+            && beta < regicide.core.types.SCORE_MATE_BOUND
             && b.has_non_pawn_material(b.side) {
             let bonus_r = (eval - beta) / 200
             let clamped_bonus = if bonus_r > 3 { 3 } else if bonus_r < 0 { 0 } else { bonus_r }
@@ -1411,8 +1440,8 @@ priv fn pvs(
     let stage: u8 = if use_staged_gen { 0u8 } else { 3u8 }
     let list_idx: u64 = 0
     let list_count: u64 = 0
-    let bad_caps: [u32; 48] = [0; 48]
-    let bad_scores: [i32; 48] = [0; 48]
+    let bad_caps: [u32; 96] = [0; 96]
+    let bad_scores: [i32; 96] = [0; 96]
     let bad_count: u64 = 0
     let special_idx: u8 = 0
     let tried_k1 = regicide.core.types.MOVE_NONE
@@ -1456,13 +1485,13 @@ priv fn pvs(
                     mv_score = psc
                 } else {
                     // First negative score means all remaining tacticals are losing captures; save them for Stage 2
-                    if bad_count < 48 {
+                    if bad_count < 96 {
                         bad_caps[bad_count] = pmv
                         bad_scores[bad_count] = psc
                         bad_count += 1
                     }
                     while list_idx < list_count {
-                        if bad_count < 48 {
+                        if bad_count < 96 {
                             bad_caps[bad_count] = st.ply_slots[slot].list.moves[list_idx]
                             bad_scores[bad_count] = st.ply_slots[slot].scores[list_idx]
                             bad_count += 1
@@ -1594,7 +1623,10 @@ priv fn pvs(
         // Singular Extensions (+1 / Double +2), Multi-Cut & Negative Extensions
         let move_ext: i32 = 0
         if want_singular && mv == tt_move && next_ext_count < MAX_EXTENSIONS && ply < regicide.core.types.MAX_PLY - 8 {
-            let s_beta = tt_score - 3 * depth.to_i32()
+            let raw_s_beta = tt_score - 3 * depth.to_i32()
+            let s_min = -(regicide.core.types.SCORE_MATE_BOUND - 1)
+            let s_max = regicide.core.types.SCORE_MATE_BOUND - 1
+            let s_beta = if raw_s_beta < s_min { s_min } else if raw_s_beta > s_max { s_max } else { raw_s_beta }
             let s_depth = (depth - 1) / 2
             let s_sc = pvs(mut b, t, tt, net_opt, mut st, stop_flag, s_depth, ply, s_beta - 1, s_beta, false, true, next_ext_count, mv, cut_node)
             if st.stopped {
