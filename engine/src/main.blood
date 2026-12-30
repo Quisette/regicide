@@ -256,21 +256,75 @@ priv fn run_bench_nnue() -> u8 needs { std.sys.Stdio } {
     if write_stdout(out) { 0 } else { 1 }
 }
 
+priv fn exe_dir_from_argv0() -> Option<str> needs { std.sys.Env } {
+    if std.os.argv0_bytes() is .Some(raw) {
+        let v = raw.view_of()
+        let last_sep: u64 = 0
+        let found = false
+        for i in 0..v.len() {
+            if v[i] == '/' || v[i] == '\\' {
+                last_sep = i
+                found = true
+            }
+        }
+        if found {
+            let dir = if last_sep == 0 {
+                "/"
+            } else {
+                std.text.from_utf8_lossy(v[0..last_sep])
+            }
+            if !dir.is_empty() {
+                return .Some(dir)
+            }
+        }
+    }
+    .None
+}
+
+priv fn try_valid_rnue(path: str) -> bool needs { std.sys.Stdio, std.sys.Fs } {
+    try {
+        let _ = regicide.core.nnue.load_rnue_file(path)?
+        true
+    } catch {
+        regicide.core.nnue.NnueError.Io => false,
+        e => {
+            std.sys.Stdio.eprintln("warn: default $path invalid ($e); skipping")
+            false
+        },
+    }
+}
+
+priv fn resolve_default_eval_file() -> str needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+    if std.os.env_bytes("REGICIDE_EVAL_FILE") is .Some(raw) {
+        let env_path = std.text.from_utf8_lossy(raw.view_of())
+        if !env_path.is_empty() && try_valid_rnue(env_path) {
+            return env_path
+        }
+    }
+    if try_valid_rnue("data/regicide.rnue") {
+        return "data/regicide.rnue"
+    }
+    if exe_dir_from_argv0() is .Some(dir) {
+        let sibling = "$dir/data/regicide.rnue"
+        if try_valid_rnue(sibling) {
+            return sibling
+        }
+        let parent = "$dir/../data/regicide.rnue"
+        if try_valid_rnue(parent) {
+            return parent
+        }
+    }
+    ""
+}
+
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Fs } {
     let args = std.os.args()
     if args.len() == 0 {
-        return try {
-            let _ = regicide.core.nnue.load_rnue_file("data/regicide.rnue")?
-            provide { std.tasks.PoolTasks } { regicide.uci.run_uci_loop_with_eval("data/regicide.rnue") }
-        } catch {
-            regicide.core.nnue.NnueError.Io => {
-                provide { std.tasks.PoolTasks } { regicide.uci.run_uci_loop() }
-            },
-            e => {
-                std.sys.Stdio.eprintln("warn: default data/regicide.rnue invalid ($e); falling back to classical")
-                provide { std.tasks.PoolTasks } { regicide.uci.run_uci_loop() }
-            },
+        let default_eval = resolve_default_eval_file()
+        if !default_eval.is_empty() {
+            return provide { std.tasks.PoolTasks } { regicide.uci.run_uci_loop_with_eval(default_eval) }
         }
+        return provide { std.tasks.PoolTasks } { regicide.uci.run_uci_loop() }
     }
     if args.len() >= 2 && args[0] == "--eval-file" {
         let path = args[1]

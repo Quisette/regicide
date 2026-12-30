@@ -92,6 +92,9 @@ pub layer SearchReporter.Null: SearchReporter {
 
 /// Format UCI score field: `cp <n>` or `mate <+/-m>`.
 pub fn format_uci_score(score: i32) -> str {
+    if score == regicide.core.types.SCORE_MATE || score == -regicide.core.types.SCORE_MATE {
+        return "mate 0"
+    }
     let out = std.bytes.Bytes.with_capacity(24)
     if score > regicide.core.types.SCORE_MATE_BOUND {
         let plies = regicide.core.types.SCORE_MATE - score
@@ -328,6 +331,14 @@ pub fn SearchState.clear_heuristics(mut st: SearchState) {
         st.w_nonpawn_corrhist[i] = 0
         st.b_nonpawn_corrhist[i] = 0
         st.minor_corrhist[i] = 0
+    }
+    for i in 0..128 {
+        st.prev_move[i] = 0
+        st.prev_piece[i] = regicide.core.types.EMPTY
+        st.eval_stack[i] = regicide.core.types.SCORE_NONE
+    }
+    for i in 0..st.root_move_nodes.len() {
+        st.root_move_nodes[i] = 0
     }
 }
 
@@ -2044,6 +2055,18 @@ priv fn search_worker(
         let now_end = SearchClock.now_ns()
         let elapsed_ms = if now_end >= start_ns { (now_end - start_ns) / 1_000_000 } else { 0 }
         let term_score = if b.in_check(t) { -regicide.core.types.SCORE_MATE } else { 0 }
+        if emit_info {
+            SearchReporter.report(SearchInfo {
+                rank: 0,
+                depth: 0,
+                seldepth: 0,
+                score: term_score,
+                nodes: 0,
+                elapsed_ms,
+                hashfull: 0,
+                pv: [],
+            })
+        }
         return SearchResult {
             best_move: regicide.core.types.MOVE_NONE,
             score: term_score,
@@ -2094,14 +2117,25 @@ priv fn search_worker(
     // Split helpers between deep first-line searches and the other roots.
     // Only the main worker reports lines and chooses the final move.
     let multi = limits.multipv > 1 && thread_id % 2 == 0
-    let requested = if limits.multipv > 10 { 10u64 } else { limits.multipv }
+    let requested = if limits.multipv > 256 { 256u64 } else { limits.multipv }
     let line_count = if requested < root_moves.count { requested } else { root_moves.count }
-    let previous_moves: [u32; 10] = [0; 10]
-    let previous_scores: [i32; 10] = [0; 10]
-    let order: [u64; 10] = [0; 10]
-    let line_scores: [i32; 10] = [0; 10]
-    let lengths: [u64; 10] = [0; 10]
-    let lines: [u32; 1280] = [0; 1280]
+    let mpv_cap: u64 = if multi { line_count } else { 0 }
+    let previous_moves: Vec<u32> = Vec.with_capacity(mpv_cap)
+    let previous_scores: Vec<i32> = Vec.with_capacity(mpv_cap)
+    let order: Vec<u64> = Vec.with_capacity(mpv_cap)
+    let line_scores: Vec<i32> = Vec.with_capacity(mpv_cap)
+    let lengths: Vec<u64> = Vec.with_capacity(mpv_cap)
+    let lines: Vec<u32> = Vec.with_capacity(mpv_cap * 128)
+    for _ in 0..mpv_cap {
+        previous_moves.push(0)
+        previous_scores.push(0)
+        order.push(0)
+        line_scores.push(0)
+        lengths.push(0)
+        for _ in 0..128 {
+            lines.push(0)
+        }
+    }
     while depth <= max_d {
         if depth > 1 || thread_id > 0 {
             if stop_flag.load(std.sync.Ordering.Relaxed) {
@@ -2121,10 +2155,19 @@ priv fn search_worker(
             }
         }
 
+        // Guarantee single-PV searches always complete depth 1 before applying node limits,
+        // so UCI analysis callers always receive at least one exact info line.
+        let saved_max_nodes = st.max_nodes
+        if depth == 1 && !multi {
+            st.max_nodes = 0
+        }
         let (iter_score, iter_move, searched_any) = search_root_rank(
             mut b, t, tt, net_opt, mut st, stop_flag, mut root_moves, depth,
             best_move, best_score, completed_depth, thread_id
         )
+        if depth == 1 && !multi {
+            st.max_nodes = saved_max_nodes
+        }
 
         if thread_id > 0 && st.nodes > last_published_nodes {
             let _ = helper_nodes_pub.fetch_add(st.nodes - last_published_nodes, std.sync.Ordering.Relaxed)
@@ -2135,6 +2178,28 @@ priv fn search_worker(
             if completed_depth == 0 && searched_any {
                 best_move = iter_move
                 best_score = iter_score
+                best_pv.clear()
+                if st.pv_len[0] > 0 {
+                    for k in 0..st.pv_len[0] { best_pv.push(st.pv_table[k]) }
+                } else {
+                    best_pv.push(best_move)
+                }
+                if emit_info && !multi {
+                    let now_rep = SearchClock.now_ns()
+                    let elapsed_ms = if now_rep >= start_ns { (now_rep - start_ns) / 1_000_000 } else { 0 }
+                    let hf = if st.cfg.use_tt { tt.hashfull_permille() } else { 0 }
+                    let total_n = st.nodes + helper_nodes_pub.load(std.sync.Ordering.Relaxed)
+                    SearchReporter.report(SearchInfo {
+                        rank: 0,
+                        depth: 1,
+                        seldepth: st.seldepth,
+                        score: best_score,
+                        nodes: total_n,
+                        elapsed_ms,
+                        hashfull: hf,
+                        pv: best_pv.clone(),
+                    })
+                }
             }
             break
         }
@@ -2251,23 +2316,32 @@ priv fn search_worker(
             let elapsed_ms = if now_rep >= start_ns { (now_rep - start_ns) / 1_000_000 } else { 0 }
             let hf = if st.cfg.use_tt { tt.hashfull_permille() } else { 0 }
             let total_n = st.nodes + helper_nodes_pub.load(std.sync.Ordering.Relaxed)
-            let count = if multi { line_count } else { 1u64 }
-            for idx in 0..count {
-                let slot = order[idx]
-                let pv = if multi {
+            if multi {
+                for idx in 0..line_count {
+                    let slot = order[idx]
                     let moves: Vec<u32> = Vec.with_capacity(lengths[slot])
                     for k in 0..lengths[slot] { moves.push(lines[slot * 128 + k]) }
-                    move moves
-                } else { best_pv.clone() }
+                    SearchReporter.report(SearchInfo {
+                        rank: idx + 1,
+                        depth: completed_depth,
+                        seldepth: st.seldepth,
+                        score: line_scores[slot],
+                        nodes: total_n,
+                        elapsed_ms,
+                        hashfull: hf,
+                        pv: move moves,
+                    })
+                }
+            } else {
                 SearchReporter.report(SearchInfo {
-                    rank: if multi { idx + 1 } else { 0 },
+                    rank: 0,
                     depth: completed_depth,
                     seldepth: st.seldepth,
-                    score: if multi { line_scores[slot] } else { best_score },
+                    score: best_score,
                     nodes: total_n,
                     elapsed_ms,
                     hashfull: hf,
-                    pv: move pv,
+                    pv: best_pv.clone(),
                 })
             }
         }

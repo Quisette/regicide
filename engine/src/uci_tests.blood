@@ -46,7 +46,7 @@ test "uci MultiPV ranks distinct searchmoves and bestmove follows rank one" {
         std.sys.Stdio.Capture.feed_text(script)
         assert run_uci_loop() == 0
         let out = std.sys.Stdio.Capture.stdout_text()?
-        assert out.contains("option name MultiPV type spin default 1 min 1 max 10")
+        assert out.contains("option name MultiPV type spin default 1 min 1 max 256")
         let lines = out.lines()
         let first = ""
         let count: u64 = 0
@@ -246,3 +246,33 @@ test "uci EvalFile loads valid rnue weights and fails loudly on missing file" {
         assert out.contains("bestmove ")
     } }
 }
+
+test "uci terminal checkmate and stalemate emit depth 0 info and low-node single-PV emits depth 1" {
+    provide { std.sys.Host } { provide { std.sys.Stdio.Capture, std.tasks.PoolTasks } {
+        let script = "position fen 7k/5Q2/6K1/8/8/8/8/8 b - - 0 1\n"
+        script.push("go depth 1\n")
+        script.push("position fen 7k/6Q1/6K1/8/8/8/8/8 b - - 0 1\n")
+        script.push("go depth 1\n")
+        script.push("position startpos\n")
+        script.push("go nodes 1\n")
+        std.sys.Stdio.Capture.feed_text(script)
+
+        assert run_uci_loop() == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("info depth 0 seldepth 0 score cp 0 ")
+        assert out.contains("info depth 0 seldepth 0 score mate 0 ")
+        assert out.contains("info depth 1 ")
+    } }
+}
+
+test "uci MultiPV supports more than ten lines" {
+    provide { std.sys.Host } { provide { std.sys.Stdio.Capture, std.tasks.PoolTasks } {
+        std.sys.Stdio.Capture.feed_text("setoption name MultiPV value 15\nposition startpos\ngo depth 3\n")
+        assert run_uci_loop() == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("info depth 3 ")
+        assert out.contains(" multipv 15 score ")
+        assert out.contains("bestmove ")
+    } }
+}
+
