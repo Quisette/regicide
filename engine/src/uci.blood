@@ -191,12 +191,15 @@ priv fn parse_u64_opt(s: str) -> Option<u64> {
     }
 }
 
-/// Parse a `position` command into a fresh Board; returns `.None` on error without mutating caller's board.
-pub fn parse_position(tokens: [str], tables: regicide.core.board.Tables) -> Option<regicide.core.board.Board> {
+/// Parse a `position` command into `(Board, raw_fen)`; returns `.None` on error without mutating caller's board.
+/// Preserves the exact 6 space-separated FEN tokens when `position fen <6 tokens>` has no `moves`
+/// (and `STARTPOS_FEN` for `startpos` with no `moves`), else returns `board.to_fen()`.
+pub fn parse_position(tokens: [str], tables: regicide.core.board.Tables) -> Option<(regicide.core.board.Board, str)> {
     if tokens.len() < 2 {
         return .None
     }
     let idx: u64 = 1
+    let raw_fen = regicide.core.types.STARTPOS_FEN
     let b = if tokens[idx] == "startpos" {
         idx += 1
         regicide.core.board.Board.startpos(tables)
@@ -216,6 +219,7 @@ pub fn parse_position(tokens: [str], tables: regicide.core.board.Tables) -> Opti
         } catch {
             std.Malformed { .. } => { return .None },
         }
+        raw_fen = fen.clone()
         try {
             regicide.core.board.Board.from_fen(fen, tables)?
         } catch {
@@ -236,16 +240,22 @@ pub fn parse_position(tokens: [str], tables: regicide.core.board.Tables) -> Opti
         return .None
     }
 
-    if idx < tokens.len() && tokens[idx] == "moves" {
+    let applied_moves = false
+    if idx < tokens.len() {
+        if tokens[idx] != "moves" {
+            return .None
+        }
         idx += 1
         while idx < tokens.len() {
             let om = regicide.core.movegen.parse_uci_move(b, tables, tokens[idx])
             let .Some(mv) = om else { return .None }
             b.make_move(tables, mv)
+            applied_moves = true
             idx += 1
         }
     }
-    .Some(b)
+    let out_fen = if applied_moves { b.to_fen() } else { raw_fen }
+    .Some((b, out_fen))
 }
 
 /// Parse a `go` command into `SearchLimits` and optional `searchmoves`.
@@ -335,6 +345,106 @@ pub fn parse_go(
     (lim, smoves)
 }
 
+/// Parsed `certificate <move> <horizon> [nodes <cap>]` command arguments.
+pub enum CertParseResult {
+    Ok {
+        move_uci: str
+        horizon: u64
+        node_cap: u64
+    }
+    InvalidArguments
+    InvalidHorizon
+}
+
+/// Strictly parse `certificate <move> <horizon> [nodes <cap>]`.
+pub fn parse_certificate(tokens: [str]) -> CertParseResult {
+    if tokens.len() != 3 && tokens.len() != 5 {
+        return CertParseResult.InvalidArguments
+    }
+    let node_cap: u64 = if tokens.len() == 5 {
+        if tokens[3] != "nodes" {
+            return CertParseResult.InvalidArguments
+        }
+        let .Some(cap) = parse_u64_opt(tokens[4]) else {
+            return CertParseResult.InvalidArguments
+        }
+        if cap < 1 {
+            return CertParseResult.InvalidArguments
+        }
+        cap
+    } else {
+        regicide.core.certificate.DEFAULT_NODE_CAP
+    }
+    let .Some(horizon) = parse_u64_opt(tokens[2]) else {
+        return CertParseResult.InvalidHorizon
+    }
+    if !regicide.core.certificate.is_valid_horizon(horizon) {
+        return CertParseResult.InvalidHorizon
+    }
+    CertParseResult.Ok {
+        move_uci: tokens[1].clone(),
+        horizon,
+        node_cap,
+    }
+}
+
+/// Parsed `refute <move> <horizon> <value> [nodes <cap>]` command arguments.
+pub enum RefuteParseResult {
+    Ok {
+        move_uci: str
+        horizon: u64
+        value: regicide.core.certificate.CertValue
+        node_cap: u64
+    }
+    InvalidArguments
+    InvalidHorizon
+    InvalidValue
+}
+
+/// Strictly parse `refute <move> <horizon> <value> [nodes <cap>]`.
+pub fn parse_refute(tokens: [str]) -> RefuteParseResult {
+    if tokens.len() != 4 && tokens.len() != 6 {
+        return RefuteParseResult.InvalidArguments
+    }
+    let node_cap: u64 = if tokens.len() == 6 {
+        if tokens[4] != "nodes" {
+            return RefuteParseResult.InvalidArguments
+        }
+        let .Some(cap) = parse_u64_opt(tokens[5]) else {
+            return RefuteParseResult.InvalidArguments
+        }
+        if cap < 1 {
+            return RefuteParseResult.InvalidArguments
+        }
+        cap
+    } else {
+        regicide.core.certificate.DEFAULT_REFUTE_NODE_CAP
+    }
+    let .Some(horizon) = parse_u64_opt(tokens[2]) else {
+        return RefuteParseResult.InvalidHorizon
+    }
+    if !regicide.core.certificate.is_valid_horizon(horizon) {
+        return RefuteParseResult.InvalidHorizon
+    }
+    let value = if tokens[3] == "mate" {
+        regicide.core.certificate.CertValue.Mate
+    } else {
+        let .Some(v) = parse_u64_opt(tokens[3]) else {
+            return RefuteParseResult.InvalidValue
+        }
+        if v < regicide.core.certificate.MIN_VALUE.to_u64() || v > regicide.core.certificate.MAX_VALUE.to_u64() {
+            return RefuteParseResult.InvalidValue
+        }
+        regicide.core.certificate.CertValue.Pawns { v: v.to_i32() }
+    }
+    RefuteParseResult.Ok {
+        move_uci: tokens[1].clone(),
+        horizon,
+        value,
+        node_cap,
+    }
+}
+
 priv fn wait_worker_idle(
     mut worker_busy: bool,
     stop_flag: std.sync.Atomic<bool>,
@@ -389,15 +499,15 @@ priv fn apply_setoption(
     let val = std.text.from_utf8_lossy(val_buf.view_of())
     if option_matches(name, "multipv") {
         if parse_u64_opt(val) is .Some(n) {
-            if n >= 1 && n <= 10 { multipv = n }
+            if n >= 1 && n <= 256 { multipv = n }
         }
-    } else if name == "Move Overhead" || name == "move overhead" {
+    } else if option_matches(name, "move overhead") {
         if parse_u64_opt(val) is .Some(v) {
             if v <= 5000 {
                 move_overhead_ms = v
             }
         }
-    } else if name == "Hash" || name == "hash" {
+    } else if option_matches(name, "hash") {
         if parse_u64_opt(val) is .Some(mb) {
             if mb >= 1 && mb <= 2048 {
                 if job_sink.send(WorkerMsg.ResizeHash { mb }) is .Ok(_) {
@@ -406,12 +516,12 @@ priv fn apply_setoption(
                 }
             }
         }
-    } else if name == "Clear Hash" || name == "clear hash" {
+    } else if option_matches(name, "clear hash") {
         if job_sink.send(WorkerMsg.ClearHash) is .Ok(_) {
             worker_busy = true
             wait_worker_idle(mut worker_busy, stop_flag, done_ch, false)
         }
-    } else if name == "Threads" || name == "threads" {
+    } else if option_matches(name, "threads") {
         if parse_u64_opt(val) is .Some(n) {
             if n >= 1 && n <= 16 {
                 if job_sink.send(WorkerMsg.SetThreads { threads: n }) is .Ok(_) {
@@ -420,13 +530,13 @@ priv fn apply_setoption(
                 }
             }
         }
-    } else if name == "EvalFile" || name == "evalfile" {
+    } else if option_matches(name, "evalfile") {
         if job_sink.send(WorkerMsg.LoadEvalFile { path: val }) is .Ok(_) {
             worker_busy = true
             wait_worker_idle(mut worker_busy, stop_flag, done_ch, false)
         }
-    } else if name == "UseNNUE" || name == "usennue" {
-        let enabled = val == "true" || val == "1" || val == "on"
+    } else if option_matches(name, "usennue") {
+        let enabled = option_matches(val, "true") || val == "1" || option_matches(val, "on")
         if job_sink.send(WorkerMsg.SetUseNnue { enabled }) is .Ok(_) {
             worker_busy = true
             wait_worker_idle(mut worker_busy, stop_flag, done_ch, false)
@@ -438,7 +548,10 @@ priv fn apply_setoption(
 priv fn dispatch_line(
     line: str,
     tables: regicide.core.board.Tables,
+    init_eval_file: str,
     mut board: regicide.core.board.Board,
+    mut position_valid: bool,
+    mut position_fen: str,
     mut move_overhead_ms: u64,
     mut multipv: u64,
     mut worker_busy: bool,
@@ -453,17 +566,23 @@ priv fn dispatch_line(
     let cmd = tokens[0]
     if cmd == "uci" {
         let v = regicide.core.version()
-        let out = std.bytes.Bytes.with_capacity(256)
+        let out = std.bytes.Bytes.with_capacity(320)
         out.push_str("id name Regicide ")
         out.push_str(v)
         out.push_str("\nid author Adolanium\n")
         out.push_str("option name Hash type spin default 16 min 1 max 2048\n")
         out.push_str("option name Clear Hash type button\n")
-        out.push_str("option name MultiPV type spin default 1 min 1 max 10\n")
+        out.push_str("option name MultiPV type spin default 1 min 1 max 256\n")
         out.push_str("option name Threads type spin default 1 min 1 max 16\n")
         out.push_str("option name Move Overhead type spin default 15 min 0 max 5000\n")
-        out.push_str("option name EvalFile type string default <empty>\n")
-        out.push_str("option name UseNNUE type check default false\n")
+        if init_eval_file.is_empty() {
+            out.push_str("option name EvalFile type string default <empty>\n")
+            out.push_str("option name UseNNUE type check default false\n")
+        } else {
+            out.push_str("option name EvalFile type string default ")
+            out.push_str(init_eval_file)
+            out.push_str("\noption name UseNNUE type check default true\n")
+        }
         out.push_str("uciok\n")
         let _ = write_out_line(std.bytes.Bytes.into_str(move out) ?? "uciok\n")
         return false
@@ -480,6 +599,8 @@ priv fn dispatch_line(
     if cmd == "ucinewgame" {
         wait_worker_idle(mut worker_busy, stop_flag, done_ch, true)
         board = regicide.core.board.Board.startpos(tables)
+        position_valid = true
+        position_fen = regicide.core.types.STARTPOS_FEN
         if job_sink.send(WorkerMsg.ClearHash) is .Ok(_) {
             worker_busy = true
             wait_worker_idle(mut worker_busy, stop_flag, done_ch, false)
@@ -488,9 +609,12 @@ priv fn dispatch_line(
     }
     if cmd == "position" {
         wait_worker_idle(mut worker_busy, stop_flag, done_ch, true)
-        if parse_position(tokens, tables) is .Some(nb) {
+        if parse_position(tokens, tables) is .Some((nb, raw_fen)) {
             board = nb
+            position_valid = true
+            position_fen = raw_fen
         } else {
+            position_valid = false
             std.sys.Stdio.eprintln("warn: ignored malformed position command")
         }
         return false
@@ -520,6 +644,141 @@ priv fn dispatch_line(
         wait_worker_idle(mut worker_busy, stop_flag, done_ch, true)
         return false
     }
+    if cmd == "certificate" {
+        wait_worker_idle(mut worker_busy, stop_flag, done_ch, true)
+        if !position_valid {
+            let _ = write_out_line("ecep_error invalid_position\n")
+            return false
+        }
+        match parse_certificate(tokens) {
+            CertParseResult.InvalidArguments => {
+                let _ = write_out_line("ecep_error invalid_arguments\n")
+            },
+            CertParseResult.InvalidHorizon => {
+                let _ = write_out_line("ecep_error invalid_horizon\n")
+            },
+            CertParseResult.Ok { move_uci, horizon, node_cap } => {
+                let outcome = regicide.core.certificate.prove_certificate(
+                    board, tables, position_fen, move_uci, horizon, node_cap
+                )
+                match outcome {
+                    regicide.core.certificate.CertOutcome.Certified { json, .. } => {
+                        let out = std.bytes.Bytes.with_capacity(json.len() + 32)
+                        out.push_str("ecep_certificate ")
+                        out.push_str(json)
+                        out.push_byte('\n')
+                        let _ = write_out_line(std.bytes.Bytes.into_str(move out) ?? "ecep_error format_failed\n")
+                    },
+                    regicide.core.certificate.CertOutcome.NoCertificate { reason } => {
+                        let out = std.bytes.Bytes.with_capacity(64)
+                        out.push_str("ecep_no_certificate ")
+                        out.push_str(reason)
+                        out.push_byte('\n')
+                        let _ = write_out_line(std.bytes.Bytes.into_str(move out) ?? "ecep_no_certificate none\n")
+                    },
+                    regicide.core.certificate.CertOutcome.Error { reason } => {
+                        let out = std.bytes.Bytes.with_capacity(64)
+                        out.push_str("ecep_error ")
+                        out.push_str(reason)
+                        out.push_byte('\n')
+                        let _ = write_out_line(std.bytes.Bytes.into_str(move out) ?? "ecep_error unknown\n")
+                    },
+                }
+            },
+        }
+        return false
+    }
+    if cmd == "threat" {
+        wait_worker_idle(mut worker_busy, stop_flag, done_ch, true)
+        if !position_valid {
+            let _ = write_out_line("ecep_error invalid_position\n")
+            return false
+        }
+        // threat <horizon> [nodes <cap>]
+        let horizon: Option<u64> = if tokens.len() == 2 || tokens.len() == 4 { parse_u64_opt(tokens[1]) } else { .None }
+        let node_cap: Option<u64> = if tokens.len() == 4 {
+            if tokens[2] == "nodes" { parse_u64_opt(tokens[3]) } else { .None }
+        } else {
+            .Some(regicide.core.certificate.DEFAULT_NODE_CAP)
+        }
+        let .Some(h) = horizon else {
+            let _ = write_out_line("ecep_error invalid_arguments\n")
+            return false
+        }
+        let .Some(cap) = node_cap else {
+            let _ = write_out_line("ecep_error invalid_arguments\n")
+            return false
+        }
+        if cap < 1 {
+            let _ = write_out_line("ecep_error invalid_arguments\n")
+            return false
+        }
+        let out = std.bytes.Bytes.with_capacity(256)
+        match regicide.core.certificate.prove_threat(board, tables, position_fen, h, cap) {
+            regicide.core.certificate.CertOutcome.Certified { json, .. } => {
+                out.push_str("ecep_certificate ")
+                out.push_str(json)
+            },
+            regicide.core.certificate.CertOutcome.NoCertificate { reason } => {
+                out.push_str("ecep_no_certificate ")
+                out.push_str(reason)
+            },
+            regicide.core.certificate.CertOutcome.Error { reason } => {
+                out.push_str("ecep_error ")
+                out.push_str(reason)
+            },
+        }
+        out.push_byte('\n')
+        let _ = write_out_line(std.bytes.Bytes.into_str(move out) ?? "ecep_error format_failed\n")
+        return false
+    }
+    if cmd == "refute" {
+        wait_worker_idle(mut worker_busy, stop_flag, done_ch, true)
+        if !position_valid {
+            let _ = write_out_line("ecep_error invalid_position\n")
+            return false
+        }
+        match parse_refute(tokens) {
+            RefuteParseResult.InvalidArguments => {
+                let _ = write_out_line("ecep_error invalid_arguments\n")
+            },
+            RefuteParseResult.InvalidHorizon => {
+                let _ = write_out_line("ecep_error invalid_horizon\n")
+            },
+            RefuteParseResult.InvalidValue => {
+                let _ = write_out_line("ecep_error invalid_value\n")
+            },
+            RefuteParseResult.Ok { move_uci, horizon, value, node_cap } => {
+                let outcome = regicide.core.certificate.prove_refutation(
+                    board, tables, position_fen, move_uci, horizon, value, node_cap
+                )
+                match outcome {
+                    regicide.core.certificate.RefuteOutcome.Refuted { json } => {
+                        let out = std.bytes.Bytes.with_capacity(json.len() + 32)
+                        out.push_str("ecep_refutation ")
+                        out.push_str(json)
+                        out.push_byte('\n')
+                        let _ = write_out_line(std.bytes.Bytes.into_str(move out) ?? "ecep_error format_failed\n")
+                    },
+                    regicide.core.certificate.RefuteOutcome.NoRefutation { reason } => {
+                        let out = std.bytes.Bytes.with_capacity(64)
+                        out.push_str("ecep_no_refutation ")
+                        out.push_str(reason)
+                        out.push_byte('\n')
+                        let _ = write_out_line(std.bytes.Bytes.into_str(move out) ?? "ecep_no_refutation holds\n")
+                    },
+                    regicide.core.certificate.RefuteOutcome.Error { reason } => {
+                        let out = std.bytes.Bytes.with_capacity(64)
+                        out.push_str("ecep_error ")
+                        out.push_str(reason)
+                        out.push_byte('\n')
+                        let _ = write_out_line(std.bytes.Bytes.into_str(move out) ?? "ecep_error unknown\n")
+                    },
+                }
+            },
+        }
+        return false
+    }
     if cmd == "quit" {
         wait_worker_idle(mut worker_busy, stop_flag, done_ch, true)
         return true
@@ -536,6 +795,8 @@ pub fn run_uci_loop() -> u8 needs { std.sys.Stdio, std.sys.Clock, std.sys.Fs, st
 pub fn run_uci_loop_with_eval(init_eval_file: str) -> u8 needs { std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
     let tables = regicide.core.board.Tables.new()
     let board = regicide.core.board.Board.startpos(tables)
+    let position_valid = true
+    let position_fen = regicide.core.types.STARTPOS_FEN
     let move_overhead_ms: u64 = 15
     let multipv: u64 = 1
     let worker_busy = false
@@ -561,7 +822,7 @@ pub fn run_uci_loop_with_eval(init_eval_file: str) -> u8 needs { std.sys.Stdio, 
                 if buf.len() > 0 {
                     let rem = std.text.from_utf8_lossy(buf.view_of())
                     buf.clear()
-                    let _ = dispatch_line(rem, tables, mut board, mut move_overhead_ms, mut multipv, mut worker_busy, job_sink, done_ch, stop_flag)
+                    let _ = dispatch_line(rem, tables, init_eval_file, mut board, mut position_valid, mut position_fen, mut move_overhead_ms, mut multipv, mut worker_busy, job_sink, done_ch, stop_flag)
                 }
                 break
             }
@@ -575,7 +836,7 @@ pub fn run_uci_loop_with_eval(init_eval_file: str) -> u8 needs { std.sys.Stdio, 
                 let line_end = if nl > 0 && d[nl - 1] == '\r' { nl - 1 } else { nl }
                 let line = std.text.from_utf8_lossy(d[0..line_end])
                 buf.consume(nl + 1)
-                if dispatch_line(line, tables, mut board, mut move_overhead_ms, mut multipv, mut worker_busy, job_sink, done_ch, stop_flag) {
+                if dispatch_line(line, tables, init_eval_file, mut board, mut position_valid, mut position_fen, mut move_overhead_ms, mut multipv, mut worker_busy, job_sink, done_ch, stop_flag) {
                     quit_now = true
                     break
                 }

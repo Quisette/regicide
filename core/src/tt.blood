@@ -242,7 +242,16 @@ pub fn TranspositionTable.store(
     let gen = tt.generation.load(std.sync.Ordering.Relaxed).to_u8()
     let adj_score = score_to_tt(score, ply)
     let clamped_score = if adj_score > 32000 { 32000 } else if adj_score < -32000 { -32000 } else { adj_score }
-    let clamped_eval = if static_eval > 32000 { 32000 } else if static_eval < -32000 { -32000 } else { static_eval }
+    let eval_limit = regicide.core.types.SCORE_MATE_BOUND - 100
+    let clamped_eval = if static_eval == regicide.core.types.SCORE_NONE {
+        regicide.core.types.SCORE_NONE
+    } else if static_eval > eval_limit {
+        eval_limit
+    } else if static_eval < -eval_limit {
+        -eval_limit
+    } else {
+        static_eval
+    }
 
     let replace_w = base
     let worst_priority: i32 = 1000000

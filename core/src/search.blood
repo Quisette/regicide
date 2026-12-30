@@ -92,6 +92,9 @@ pub layer SearchReporter.Null: SearchReporter {
 
 /// Format UCI score field: `cp <n>` or `mate <+/-m>`.
 pub fn format_uci_score(score: i32) -> str {
+    if score == regicide.core.types.SCORE_MATE || score == -regicide.core.types.SCORE_MATE {
+        return "mate 0"
+    }
     let out = std.bytes.Bytes.with_capacity(24)
     if score > regicide.core.types.SCORE_MATE_BOUND {
         let plies = regicide.core.types.SCORE_MATE - score
@@ -328,6 +331,14 @@ pub fn SearchState.clear_heuristics(mut st: SearchState) {
         st.w_nonpawn_corrhist[i] = 0
         st.b_nonpawn_corrhist[i] = 0
         st.minor_corrhist[i] = 0
+    }
+    for i in 0..128 {
+        st.prev_move[i] = 0
+        st.prev_piece[i] = regicide.core.types.EMPTY
+        st.eval_stack[i] = regicide.core.types.SCORE_NONE
+    }
+    for i in 0..st.root_move_nodes.len() {
+        st.root_move_nodes[i] = 0
     }
 }
 
@@ -787,6 +798,22 @@ priv fn pick_best_move(mut moves: [u32; 256], mut scores: [i32; 256], idx: u64, 
 }
 
 @inline(always)
+priv fn clamp_static_eval(score: i32) -> i32 {
+    let hi = regicide.core.types.SCORE_MATE_BOUND - 100
+    if score > hi { hi } else if score < -hi { -hi } else { score }
+}
+
+@inline(never)
+priv fn is_rule50_checkmate(b: regicide.core.board.Board, t: regicide.core.board.Tables) -> bool {
+    if b.halfmove >= 100 && b.in_check(t) {
+        let tmp = regicide.core.types.MoveList.new()
+        regicide.core.movegen.gen_legal(b, t, mut tmp)
+        return tmp.count == 0
+    }
+    false
+}
+
+@inline(always)
 priv fn eval_pos(
     b: regicide.core.board.Board,
     t: regicide.core.board.Tables,
@@ -794,21 +821,26 @@ priv fn eval_pos(
     mut st: SearchState,
     ply: u64
 ) -> i32 {
-    if st.cfg.use_nnue {
+    let raw = if st.cfg.use_nnue {
         if net_opt is .Some(net) {
-            let raw = regicide.core.nnue.eval_nnue(net, b, mut st.nnue_stack, ply)
+            let nn = regicide.core.nnue.eval_nnue(net, b, mut st.nnue_stack, ply)
             if b.halfmove > 40 {
                 let rem = if b.halfmove >= 100 { 10 } else { 110 - b.halfmove.to_i32() }
-                return (raw * rem) / 110
+                (nn * rem) / 110
+            } else {
+                nn
             }
-            return raw
+        } else if st.cfg.use_classical_eval {
+            regicide.core.eval.eval_classical(b, t)
+        } else {
+            regicide.core.eval.eval_simple(b)
         }
-    }
-    if st.cfg.use_classical_eval {
+    } else if st.cfg.use_classical_eval {
         regicide.core.eval.eval_classical(b, t)
     } else {
         regicide.core.eval.eval_simple(b)
     }
+    clamp_static_eval(raw)
 }
 
 /// Quiescence search with lockless atomic TT probe/store, delta pruning, and SEE losing-capture pruning.
@@ -832,6 +864,9 @@ priv fn qsearch(
         return 0
     }
     if ply > 0 && b.is_search_draw(st.root_history_len) {
+        if is_rule50_checkmate(b, t) {
+            return -(regicide.core.types.SCORE_MATE - ply.to_i32())
+        }
         return 0
     }
     if ply >= regicide.core.types.MAX_PLY - 1 {
@@ -880,7 +915,7 @@ priv fn qsearch(
         }
         static_eval = raw_stand
         let stand_pat = apply_corrhist(b, st, raw_stand)
-        if tt_hit_flag {
+        if tt_hit_flag && safe_tt_cutoff {
             if tt_bound == regicide.core.tt.BOUND_EXACT
                 || (tt_bound == regicide.core.tt.BOUND_LOWER && tt_score > stand_pat)
                 || (tt_bound == regicide.core.tt.BOUND_UPPER && tt_score < stand_pat) {
@@ -1104,6 +1139,9 @@ priv fn pvs(
         return 0
     }
     if ply > 0 && b.is_search_draw(st.root_history_len) {
+        if is_rule50_checkmate(b, t) {
+            return -(regicide.core.types.SCORE_MATE - ply.to_i32())
+        }
         return 0
     }
     if ply >= regicide.core.types.MAX_PLY - 1 {
@@ -1186,7 +1224,7 @@ priv fn pvs(
         }
         corrected = apply_corrhist(b, st, raw_eval)
         eval = corrected
-        if tt_hit_flag {
+        if tt_hit_flag && safe_tt_cutoff {
             if tt_bound == regicide.core.tt.BOUND_EXACT
                 || (tt_bound == regicide.core.tt.BOUND_LOWER && tt_score > eval)
                 || (tt_bound == regicide.core.tt.BOUND_UPPER && tt_score < eval) {
@@ -1206,6 +1244,7 @@ priv fn pvs(
     if !is_singular_search {
         // 1. Reverse Futility Pruning (Depth-scaled improving margin)
         if st.cfg.use_rfp && !is_pv && !in_check && depth <= 8
+            && eval < regicide.core.types.SCORE_MATE_BOUND
             && beta > -regicide.core.types.SCORE_MATE_BOUND && beta < regicide.core.types.SCORE_MATE_BOUND {
             let rfp_margin = (if improving { 65 } else { 85 }) * depth.to_i32()
             if eval - rfp_margin >= beta {
@@ -1229,6 +1268,7 @@ priv fn pvs(
         // 3. Guarded Null Move Pruning (with non-pawn zugzwang protection, TT-upper guard & high-depth verification)
         if st.cfg.use_nmp && !is_pv && !in_check && can_null && depth >= 3
             && eval >= beta && beta > -regicide.core.types.SCORE_MATE_BOUND
+            && beta < regicide.core.types.SCORE_MATE_BOUND
             && b.has_non_pawn_material(b.side) {
             let bonus_r = (eval - beta) / 200
             let clamped_bonus = if bonus_r > 3 { 3 } else if bonus_r < 0 { 0 } else { bonus_r }
@@ -1400,8 +1440,8 @@ priv fn pvs(
     let stage: u8 = if use_staged_gen { 0u8 } else { 3u8 }
     let list_idx: u64 = 0
     let list_count: u64 = 0
-    let bad_caps: [u32; 48] = [0; 48]
-    let bad_scores: [i32; 48] = [0; 48]
+    let bad_caps: [u32; 96] = [0; 96]
+    let bad_scores: [i32; 96] = [0; 96]
     let bad_count: u64 = 0
     let special_idx: u8 = 0
     let tried_k1 = regicide.core.types.MOVE_NONE
@@ -1445,13 +1485,13 @@ priv fn pvs(
                     mv_score = psc
                 } else {
                     // First negative score means all remaining tacticals are losing captures; save them for Stage 2
-                    if bad_count < 48 {
+                    if bad_count < 96 {
                         bad_caps[bad_count] = pmv
                         bad_scores[bad_count] = psc
                         bad_count += 1
                     }
                     while list_idx < list_count {
-                        if bad_count < 48 {
+                        if bad_count < 96 {
                             bad_caps[bad_count] = st.ply_slots[slot].list.moves[list_idx]
                             bad_scores[bad_count] = st.ply_slots[slot].scores[list_idx]
                             bad_count += 1
@@ -1583,7 +1623,10 @@ priv fn pvs(
         // Singular Extensions (+1 / Double +2), Multi-Cut & Negative Extensions
         let move_ext: i32 = 0
         if want_singular && mv == tt_move && next_ext_count < MAX_EXTENSIONS && ply < regicide.core.types.MAX_PLY - 8 {
-            let s_beta = tt_score - 3 * depth.to_i32()
+            let raw_s_beta = tt_score - 3 * depth.to_i32()
+            let s_min = -(regicide.core.types.SCORE_MATE_BOUND - 1)
+            let s_max = regicide.core.types.SCORE_MATE_BOUND - 1
+            let s_beta = if raw_s_beta < s_min { s_min } else if raw_s_beta > s_max { s_max } else { raw_s_beta }
             let s_depth = (depth - 1) / 2
             let s_sc = pvs(mut b, t, tt, net_opt, mut st, stop_flag, s_depth, ply, s_beta - 1, s_beta, false, true, next_ext_count, mv, cut_node)
             if st.stopped {
@@ -2044,6 +2087,18 @@ priv fn search_worker(
         let now_end = SearchClock.now_ns()
         let elapsed_ms = if now_end >= start_ns { (now_end - start_ns) / 1_000_000 } else { 0 }
         let term_score = if b.in_check(t) { -regicide.core.types.SCORE_MATE } else { 0 }
+        if emit_info {
+            SearchReporter.report(SearchInfo {
+                rank: 0,
+                depth: 0,
+                seldepth: 0,
+                score: term_score,
+                nodes: 0,
+                elapsed_ms,
+                hashfull: 0,
+                pv: [],
+            })
+        }
         return SearchResult {
             best_move: regicide.core.types.MOVE_NONE,
             score: term_score,
@@ -2094,14 +2149,25 @@ priv fn search_worker(
     // Split helpers between deep first-line searches and the other roots.
     // Only the main worker reports lines and chooses the final move.
     let multi = limits.multipv > 1 && thread_id % 2 == 0
-    let requested = if limits.multipv > 10 { 10u64 } else { limits.multipv }
+    let requested = if limits.multipv > 256 { 256u64 } else { limits.multipv }
     let line_count = if requested < root_moves.count { requested } else { root_moves.count }
-    let previous_moves: [u32; 10] = [0; 10]
-    let previous_scores: [i32; 10] = [0; 10]
-    let order: [u64; 10] = [0; 10]
-    let line_scores: [i32; 10] = [0; 10]
-    let lengths: [u64; 10] = [0; 10]
-    let lines: [u32; 1280] = [0; 1280]
+    let mpv_cap: u64 = if multi { line_count } else { 0 }
+    let previous_moves: Vec<u32> = Vec.with_capacity(mpv_cap)
+    let previous_scores: Vec<i32> = Vec.with_capacity(mpv_cap)
+    let order: Vec<u64> = Vec.with_capacity(mpv_cap)
+    let line_scores: Vec<i32> = Vec.with_capacity(mpv_cap)
+    let lengths: Vec<u64> = Vec.with_capacity(mpv_cap)
+    let lines: Vec<u32> = Vec.with_capacity(mpv_cap * 128)
+    for _ in 0..mpv_cap {
+        previous_moves.push(0)
+        previous_scores.push(0)
+        order.push(0)
+        line_scores.push(0)
+        lengths.push(0)
+        for _ in 0..128 {
+            lines.push(0)
+        }
+    }
     while depth <= max_d {
         if depth > 1 || thread_id > 0 {
             if stop_flag.load(std.sync.Ordering.Relaxed) {
@@ -2121,10 +2187,19 @@ priv fn search_worker(
             }
         }
 
+        // Guarantee single-PV searches always complete depth 1 before applying node limits,
+        // so UCI analysis callers always receive at least one exact info line.
+        let saved_max_nodes = st.max_nodes
+        if depth == 1 && !multi {
+            st.max_nodes = 0
+        }
         let (iter_score, iter_move, searched_any) = search_root_rank(
             mut b, t, tt, net_opt, mut st, stop_flag, mut root_moves, depth,
             best_move, best_score, completed_depth, thread_id
         )
+        if depth == 1 && !multi {
+            st.max_nodes = saved_max_nodes
+        }
 
         if thread_id > 0 && st.nodes > last_published_nodes {
             let _ = helper_nodes_pub.fetch_add(st.nodes - last_published_nodes, std.sync.Ordering.Relaxed)
@@ -2135,6 +2210,28 @@ priv fn search_worker(
             if completed_depth == 0 && searched_any {
                 best_move = iter_move
                 best_score = iter_score
+                best_pv.clear()
+                if st.pv_len[0] > 0 {
+                    for k in 0..st.pv_len[0] { best_pv.push(st.pv_table[k]) }
+                } else {
+                    best_pv.push(best_move)
+                }
+                if emit_info && !multi {
+                    let now_rep = SearchClock.now_ns()
+                    let elapsed_ms = if now_rep >= start_ns { (now_rep - start_ns) / 1_000_000 } else { 0 }
+                    let hf = if st.cfg.use_tt { tt.hashfull_permille() } else { 0 }
+                    let total_n = st.nodes + helper_nodes_pub.load(std.sync.Ordering.Relaxed)
+                    SearchReporter.report(SearchInfo {
+                        rank: 0,
+                        depth: 1,
+                        seldepth: st.seldepth,
+                        score: best_score,
+                        nodes: total_n,
+                        elapsed_ms,
+                        hashfull: hf,
+                        pv: best_pv.clone(),
+                    })
+                }
             }
             break
         }
@@ -2251,23 +2348,32 @@ priv fn search_worker(
             let elapsed_ms = if now_rep >= start_ns { (now_rep - start_ns) / 1_000_000 } else { 0 }
             let hf = if st.cfg.use_tt { tt.hashfull_permille() } else { 0 }
             let total_n = st.nodes + helper_nodes_pub.load(std.sync.Ordering.Relaxed)
-            let count = if multi { line_count } else { 1u64 }
-            for idx in 0..count {
-                let slot = order[idx]
-                let pv = if multi {
+            if multi {
+                for idx in 0..line_count {
+                    let slot = order[idx]
                     let moves: Vec<u32> = Vec.with_capacity(lengths[slot])
                     for k in 0..lengths[slot] { moves.push(lines[slot * 128 + k]) }
-                    move moves
-                } else { best_pv.clone() }
+                    SearchReporter.report(SearchInfo {
+                        rank: idx + 1,
+                        depth: completed_depth,
+                        seldepth: st.seldepth,
+                        score: line_scores[slot],
+                        nodes: total_n,
+                        elapsed_ms,
+                        hashfull: hf,
+                        pv: move moves,
+                    })
+                }
+            } else {
                 SearchReporter.report(SearchInfo {
-                    rank: if multi { idx + 1 } else { 0 },
+                    rank: 0,
                     depth: completed_depth,
                     seldepth: st.seldepth,
-                    score: if multi { line_scores[slot] } else { best_score },
+                    score: best_score,
                     nodes: total_n,
                     elapsed_ms,
                     hashfull: hf,
-                    pv: move pv,
+                    pv: best_pv.clone(),
                 })
             }
         }

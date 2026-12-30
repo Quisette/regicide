@@ -140,3 +140,67 @@ test "lockless atomic tt concurrent 8-thread collision stress" {
         assert hits.load(std.sync.Ordering.Acquire) > 10000
     }
 }
+
+test "tt preserves SCORE_NONE static_eval clamps extreme evals and handles zero hash" {
+    let tt = TranspositionTable.with_buckets(16)
+    let mv = regicide.core.types.make_move(12, 28, regicide.core.types.FLAG_DOUBLE_PAWN)
+
+    // 1. SCORE_NONE (used when in check) must round-trip identically without clamping to SCORE_INF
+    let h_chk: u64 = 0xABCD_1234_5678_9EF0
+    tt.store(h_chk, mv, -150, regicide.core.types.SCORE_NONE, 5, BOUND_EXACT, 2, true)
+    let hit_chk = tt.probe(h_chk, 2)
+    assert hit_chk.found
+    assert hit_chk.static_eval == regicide.core.types.SCORE_NONE
+    assert hit_chk.score == -150
+
+    // 2. Extreme out-of-range static_eval values clamp inside [-29900, 29900] and never collide with SCORE_NONE
+    let eval_limit = regicide.core.types.SCORE_MATE_BOUND - 100
+    tt.store(0x1111_2222_3333_4444, mv, 100, 50000, 4, BOUND_LOWER, 0, false)
+    let hi_hit = tt.probe(0x1111_2222_3333_4444, 0)
+    assert hi_hit.found
+    assert hi_hit.static_eval == eval_limit
+    assert hi_hit.static_eval != regicide.core.types.SCORE_NONE
+
+    tt.store(0x5555_6666_7777_8888, mv, -100, -50000, 4, BOUND_UPPER, 0, false)
+    let lo_hit = tt.probe(0x5555_6666_7777_8888, 0)
+    assert lo_hit.found
+    assert lo_hit.static_eval == -eval_limit
+
+    // 3. Zero hash key must NOT falsely match an empty table, and must round-trip once stored
+    assert !tt.probe(0u64, 0).found
+    tt.store(0u64, mv, 42, 35, 3, BOUND_EXACT, 0, false)
+    let zhit = tt.probe(0u64, 0)
+    assert zhit.found
+    assert zhit.best_move == mv
+    assert zhit.score == 42
+    assert zhit.static_eval == 35
+
+    // 4. Exhaustive mate-score & boundary ply normalization across plies 0..120
+    let non_mate_bounds: [i32; 5] = [
+        -regicide.core.types.SCORE_MATE_BOUND,
+        -regicide.core.types.SCORE_MATE_BOUND + 1,
+        0,
+        regicide.core.types.SCORE_MATE_BOUND - 1,
+        regicide.core.types.SCORE_MATE_BOUND
+    ]
+    for ply in 0..120 {
+        // Non-mate scores (including exact +/-SCORE_MATE_BOUND) are ply-invariant
+        for bi in 0..5 {
+            let s = non_mate_bounds[bi]
+            assert score_to_tt(s, ply) == s
+            assert score_from_tt(s, ply) == s
+        }
+        // Mate-in-d from ply round-trips cleanly and translates accurately to ply2
+        let mate_in_5 = regicide.core.types.SCORE_MATE - (ply.to_i32() + 5)
+        let tt_m = score_to_tt(mate_in_5, ply)
+        assert tt_m == regicide.core.types.SCORE_MATE - 5
+        assert score_from_tt(tt_m, ply) == mate_in_5
+        assert score_from_tt(tt_m, 0) == regicide.core.types.SCORE_MATE - 5
+
+        let mated_in_4 = -(regicide.core.types.SCORE_MATE - (ply.to_i32() + 4))
+        let tt_md = score_to_tt(mated_in_4, ply)
+        assert tt_md == -(regicide.core.types.SCORE_MATE - 4)
+        assert score_from_tt(tt_md, ply) == mated_in_4
+        assert score_from_tt(tt_md, 0) == -(regicide.core.types.SCORE_MATE - 4)
+    }
+}

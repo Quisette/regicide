@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+set -euo pipefail
+REAL_CLANG="$HOME/.local/llvm-19/bin/clang"
+if [ ! -x "$REAL_CLANG" ]; then
+    REAL_CLANG="$(command -v clang)"
+fi
+args=()
+is_link=0
+is_compile=0
+has_mcpu=0
+for a in "$@"; do
+    case "$a" in
+        --ld-path=*)
+            is_link=1
+            args+=("$a")
+            ;;
+        -flto=full|-flto=thin|-flto)
+            is_link=1
+            args+=("$a")
+            ;;
+        -c|--version|-v)
+            is_compile=1
+            args+=("$a")
+            ;;
+        -Wl,-mllvm,-mcpu=x86-64-v3|-Wl,-mllvm,-mcpu=x86-64)
+            args+=("-Wl,-mllvm,-mcpu=rocketlake")
+            has_mcpu=1
+            ;;
+        -mcpu=x86-64-v3|-mcpu=x86-64)
+            args+=("-mcpu=rocketlake")
+            has_mcpu=1
+            ;;
+        -Wl,-plugin-opt=mcpu=x86-64|-Wl,-plugin-opt=mcpu=x86-64-v3)
+            args+=("-Wl,-plugin-opt=mcpu=rocketlake")
+            has_mcpu=1
+            ;;
+        *)
+            args+=("$a")
+            ;;
+    esac
+done
+if [ "$is_compile" -eq 0 ] && [ "$is_link" -eq 1 ] && [ "$has_mcpu" -eq 0 ]; then
+    args+=("-Wl,-mllvm,-mcpu=rocketlake")
+fi
+exec "$REAL_CLANG" "${args[@]}"

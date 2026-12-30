@@ -1,0 +1,784 @@
+namespace regicide.core.invariants
+
+@overflow(wrap)
+priv fn splitmix64(mut state: u64) -> u64 {
+    state += 0x9E37_79B9_7F4A_7C15
+    let z = state
+    z = (z ^ (z >> 30)) * 0xBF58_476D_1CE4_E5B9
+    z = (z ^ (z >> 27)) * 0x94D0_49BB_1331_11EB
+    z ^ (z >> 31)
+}
+
+/// Assert all internal structural, bitboard, mailbox, king, castling, and EP invariants of a Board.
+@overflow(wrap)
+priv fn assert_board_invariants(b: regicide.core.board.Board, t: regicide.core.board.Tables) {
+    assert b.side == regicide.core.types.WHITE || b.side == regicide.core.types.BLACK
+    assert (b.castling & ~regicide.core.types.CASTLE_ALL) == 0
+    assert b.fullmove >= 1
+
+    // Pairwise disjoint piece bitboards and exact color/all occupancy reconstruction
+    let w_occ: u64 = 0
+    let b_occ: u64 = 0
+    for p in 0..6 {
+        assert (w_occ & b.pieces[p]) == 0
+        w_occ |= b.pieces[p]
+    }
+    for p in 6..12 {
+        assert (b_occ & b.pieces[p]) == 0
+        b_occ |= b.pieces[p]
+    }
+    assert (w_occ & b_occ) == 0
+    assert b.occ[0] == w_occ
+    assert b.occ[1] == b_occ
+    assert b.occ[2] == (w_occ | b_occ)
+
+    // Exactly one king per side and cached king_sq consistency
+    assert b.pieces[regicide.core.types.WK.to_u64()].popcount() == 1
+    assert b.pieces[regicide.core.types.BK.to_u64()].popcount() == 1
+    let wk_sq = b.pieces[regicide.core.types.WK.to_u64()].trailing_zeros().to_u8()
+    let bk_sq = b.pieces[regicide.core.types.BK.to_u64()].trailing_zeros().to_u8()
+    assert b.king_sq[0] == wk_sq
+    assert b.king_sq[1] == bk_sq
+    assert b.mailbox[wk_sq.to_u64()] == regicide.core.types.WK
+    assert b.mailbox[bk_sq.to_u64()] == regicide.core.types.BK
+
+    // No pawns on back ranks
+    let back_ranks = regicide.core.types.RANK_1 | regicide.core.types.RANK_8
+    assert ((b.pieces[regicide.core.types.WP.to_u64()] | b.pieces[regicide.core.types.BP.to_u64()]) & back_ranks) == 0
+
+    // Mailbox <-> bitboard bijection on all 64 squares
+    for sq in 0..64 {
+        let bit = regicide.core.types.sq_bb(sq.to_u8())
+        let p = b.mailbox[sq]
+        if p == regicide.core.types.EMPTY {
+            assert (b.occ[2] & bit) == 0
+        } else {
+            assert p < 12
+            assert (b.pieces[p.to_u64()] & bit) != 0
+            let c = regicide.core.types.piece_color(p).to_u64()
+            assert (b.occ[c] & bit) != 0
+        }
+    }
+
+    // Castling rights require king and rook on home squares
+    if (b.castling & regicide.core.types.CASTLE_WK) != 0 {
+        assert b.mailbox[4] == regicide.core.types.WK && b.mailbox[7] == regicide.core.types.WR
+    }
+    if (b.castling & regicide.core.types.CASTLE_WQ) != 0 {
+        assert b.mailbox[4] == regicide.core.types.WK && b.mailbox[0] == regicide.core.types.WR
+    }
+    if (b.castling & regicide.core.types.CASTLE_BK) != 0 {
+        assert b.mailbox[60] == regicide.core.types.BK && b.mailbox[63] == regicide.core.types.BR
+    }
+    if (b.castling & regicide.core.types.CASTLE_BQ) != 0 {
+        assert b.mailbox[60] == regicide.core.types.BK && b.mailbox[56] == regicide.core.types.BR
+    }
+
+    // En passant square & hash-flag consistency
+    if b.ep_sq < 64 {
+        assert b.mailbox[b.ep_sq.to_u64()] == regicide.core.types.EMPTY
+        let r = regicide.core.types.sq_rank(b.ep_sq)
+        if b.side == regicide.core.types.WHITE {
+            assert r == 5
+            assert b.mailbox[(b.ep_sq - 8).to_u64()] == regicide.core.types.BP
+        } else {
+            assert r == 2
+            assert b.mailbox[(b.ep_sq + 8).to_u64()] == regicide.core.types.WP
+        }
+    } else {
+        assert b.ep_sq == regicide.core.types.NO_SQ
+    }
+    assert b.ep_hashed == b.has_legal_ep(t)
+
+    // Side not to move can never be in check in a legal position
+    let opp = regicide.core.types.flip_color(b.side)
+    assert !b.is_sq_attacked(t, b.king_sq[opp.to_u64()], b.side)
+    assert !regicide.core.board.is_sq_attacked_ray(b, t, b.king_sq[opp.to_u64()], b.side, b.occ[2])
+}
+
+/// Assert incremental main Zobrist hash and all 4 structural hashes match from-scratch recomputation.
+priv fn assert_zobrist_parity(b: regicide.core.board.Board, t: regicide.core.board.Tables) {
+    let (h, ph) = b.compute_hashes(t)
+    let (wnp, bnp, mh) = b.compute_corr_hashes(t)
+    assert b.hash == h
+    assert b.pawn_hash == ph
+    assert b.w_nonpawn_hash == wnp
+    assert b.b_nonpawn_hash == bnp
+    assert b.minor_hash == mh
+}
+
+/// Assert both incremental NNUE evaluation AND all 384 white/black accumulator lanes match full scalar refresh.
+priv fn assert_nnue_acc_and_eval_parity(
+    net: regicide.core.nnue.NnueNetwork,
+    b: regicide.core.board.Board,
+    mut st: regicide.core.nnue.NnueStack,
+    ply: u64
+) {
+    let inc_score = regicide.core.nnue.eval_nnue(net, b, mut st, ply)
+    let ref_score = regicide.core.nnue.eval_nnue_scalar_full(net, b)
+    assert inc_score == ref_score
+
+    let ref_w: [i16; 384] = [0; 384]
+    let ref_b: [i16; 384] = [0; 384]
+    regicide.core.nnue.refresh_perspective_scalar(net, b, regicide.core.types.WHITE, mut ref_w)
+    regicide.core.nnue.refresh_perspective_scalar(net, b, regicide.core.types.BLACK, mut ref_b)
+
+    let half_ply = ply >> 1
+    if (ply & 1) == 0 {
+        for i in 0..regicide.core.nnue.L1_SIZE {
+            assert st.w_even[half_ply].v[i] == ref_w[i]
+            assert st.b_even[half_ply].v[i] == ref_b[i]
+        }
+    } else {
+        for i in 0..regicide.core.nnue.L1_SIZE {
+            assert st.w_odd[half_ply].v[i] == ref_w[i]
+            assert st.b_odd[half_ply].v[i] == ref_b[i]
+        }
+    }
+}
+
+priv fn sorted_move_vec(list: regicide.core.types.MoveList) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(list.count)
+    for i in 0..list.count {
+        out.push(list.moves[i])
+    }
+    out.sort()
+    out
+}
+
+priv fn move_vecs_equal(a: Vec<u32>, b: Vec<u32>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+// ============================================================================
+// (a) make/unmake board round-trip symmetry & bitboard occupancy invariants
+// ============================================================================
+
+test "invariant make/unmake round-trip symmetry across special moves and clocks" {
+    let t = regicide.core.board.Tables.new()
+    let fens: [str; 8] = [
+        // White & Black castling both sides
+        "r3k2r/pppppppp/8/8/8/8/PPPPPPPP/R3K2R w KQkq - 7 12",
+        "r3k2r/pppppppp/8/8/8/8/PPPPPPPP/R3K2R b KQkq - 7 12",
+        // Legal en passant (white and black)
+        "rnbqkbnr/ppp1p1pp/8/3pPp2/8/8/PPPP1PPP/RNBQKBNR w KQkq d6 0 3",
+        "rnbqkbnr/pppp1ppp/8/8/3PpP2/8/PPP1P1PP/RNBQKBNR b KQkq d3 0 3",
+        // Horizontal pinned EP (ep_sq present, ep_hashed must be false)
+        "8/8/8/K2pP2r/8/8/8/7k w - d6 4 20",
+        // Quiet and capture promotions (white and black)
+        "3n3k/4P3/8/8/8/8/4p3/3N3K w - - 11 40",
+        "3n3k/4P3/8/8/8/8/4p3/3N3K b - - 11 40",
+        // Kiwipete: captures, rook captures stripping castling, checks, promotions, EP
+        regicide.core.types.KIWIPETE_FEN
+    ]
+
+    let list1 = regicide.core.types.MoveList.new()
+    let list2 = regicide.core.types.MoveList.new()
+
+    for fi in 0..8 {
+        let b = regicide.core.board.Board.from_fen(fens[fi], t)?
+        let snap0 = regicide.core.board.Board.from_fen(fens[fi], t)?
+        let fen0 = snap0.to_fen()
+        assert_board_invariants(b, t)
+
+        // Null move round-trip when not in check
+        if !b.in_check(t) {
+            let prev_hm = b.halfmove
+            let prev_fm = b.fullmove
+            let prev_side = b.side
+            b.make_null_move(t)
+            assert b.side == regicide.core.types.flip_color(prev_side)
+            assert b.ep_sq == regicide.core.types.NO_SQ
+            assert !b.ep_hashed
+            assert b.halfmove == prev_hm + 1
+            if prev_side == regicide.core.types.BLACK {
+                assert b.fullmove == prev_fm + 1
+            } else {
+                assert b.fullmove == prev_fm
+            }
+            b.unmake_null_move()
+            assert regicide.core.board.Board.semantic_eq(b, snap0)
+            assert b.to_fen() == fen0
+            assert b.history.len() == 0
+        }
+
+        // Exhaustive 1-ply + sampled 2-ply make/unmake round-trip
+        regicide.core.movegen.gen_legal(b, t, mut list1)
+        assert list1.count > 0
+        for i in 0..list1.count {
+            let mv = list1.moves[i]
+            let from = regicide.core.types.move_from(mv)
+            let moving = b.mailbox[from.to_u64()]
+            let moving_pt = regicide.core.types.piece_type(moving)
+            let is_cap = regicide.core.types.move_is_capture(mv)
+            let prev_hm = b.halfmove
+            let prev_fm = b.fullmove
+            let prev_side = b.side
+
+            b.make_move(t, mv)
+            assert_board_invariants(b, t)
+            assert b.side == regicide.core.types.flip_color(prev_side)
+            assert b.history.len() == 1
+
+            // Halfmove & fullmove clock invariants
+            if moving_pt == regicide.core.types.PT_PAWN || is_cap {
+                assert b.halfmove == 0
+            } else {
+                assert b.halfmove == prev_hm + 1
+            }
+            if prev_side == regicide.core.types.BLACK {
+                assert b.fullmove == prev_fm + 1
+            } else {
+                assert b.fullmove == prev_fm
+            }
+
+            // Nested 2nd-ply make/unmake round-trip on first 6 replies
+            let snap1 = regicide.core.board.Board.from_fen(b.to_fen(), t)?
+            regicide.core.movegen.gen_legal(b, t, mut list2)
+            let lim2 = if list2.count < 6 { list2.count } else { 6 }
+            for j in 0..lim2 {
+                b.make_move(t, list2.moves[j])
+                assert_board_invariants(b, t)
+                b.unmake_move()
+                assert regicide.core.board.Board.semantic_eq(b, snap1)
+                assert b.history.len() == 1
+            }
+
+            b.unmake_move()
+            assert regicide.core.board.Board.semantic_eq(b, snap0)
+            assert b.to_fen() == fen0
+            assert b.history.len() == 0
+        }
+    }
+}
+
+test "property make/unmake deep random walk symmetry and bitboard occupancy consistency" {
+    let t = regicide.core.board.Tables.new()
+    let roots: [str; 8] = [
+        regicide.core.types.STARTPOS_FEN,
+        regicide.core.types.KIWIPETE_FEN,
+        "8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1",
+        "r3k2r/Pppp1ppp/1b3nbN/nP6/BBP1P3/q4N2/Pp1P2PP/R2Q1RK1 w kq - 0 1",
+        "rnbq1k1r/pp1Pbppp/2p5/8/2B5/8/PPP1NnPP/RNBQK2R w KQ - 1 8",
+        "r4rk1/1pp1qppp/p1np1n2/2b1p1B1/2B1P1b1/P1NP1N2/1PP1QPPP/R4RK1 w - - 0 10",
+        "r3k2r/8/8/8/8/8/1B6/4K2R w Kkq - 0 1",
+        "3n3k/4P3/8/8/8/8/4p3/3N3K w - - 0 1"
+    ]
+
+    let rng: u64 = 0xA11C_E551_0B0A_5D01
+    let list = regicide.core.types.MoveList.new()
+    let total_plies: u64 = 0
+
+    for game in 0..32 {
+        let root_fen = roots[game % 8]
+        let b = regicide.core.board.Board.from_fen(root_fen, t)?
+        let root_snap = regicide.core.board.Board.from_fen(root_fen, t)?
+        let fens_along: Vec<str> = Vec.with_capacity(48)
+        fens_along.push(b.to_fen())
+
+        let plies: u64 = 0
+        while plies < 40 {
+            assert_board_invariants(b, t)
+            regicide.core.movegen.gen_legal(b, t, mut list)
+            if list.count == 0 { break }
+            let mv = list.moves[splitmix64(mut rng) % list.count]
+            b.make_move(t, mv)
+            plies += 1
+            total_plies += 1
+            fens_along.push(b.to_fen())
+        }
+
+        // Unwind ply by ply and verify FEN & invariants match at every intermediate depth
+        while plies > 0 {
+            b.unmake_move()
+            plies -= 1
+            assert_board_invariants(b, t)
+            assert b.to_fen() == fens_along[plies]
+            assert b.history.len() == plies
+        }
+        assert regicide.core.board.Board.semantic_eq(b, root_snap)
+    }
+    assert total_plies >= 800
+}
+
+// ============================================================================
+// (b) Zobrist hash parity (main, pawn, w_nonpawn, b_nonpawn, minor)
+// ============================================================================
+
+test "invariant zobrist full and structural hash parity across special moves null moves and transpositions" {
+    let t = regicide.core.board.Tables.new()
+    let fens: [str; 6] = [
+        "r3k2r/pppppppp/8/8/8/8/PPPPPPPP/R3K2R w KQkq - 0 1",
+        "r3k2r/8/8/8/8/8/1B6/4K3 w kq - 0 1",
+        "rnbqkbnr/ppp1p1pp/8/3pPp2/8/8/PPPP1PPP/RNBQKBNR w KQkq d6 0 3",
+        "8/8/8/K2pP2r/8/8/8/7k w - d6 0 1",
+        "3n3k/4P3/8/8/8/8/4p3/3N3K w - - 0 1",
+        regicide.core.types.KIWIPETE_FEN
+    ]
+
+    let list = regicide.core.types.MoveList.new()
+    for fi in 0..6 {
+        let b = regicide.core.board.Board.from_fen(fens[fi], t)?
+        assert_zobrist_parity(b, t)
+
+        if !b.in_check(t) {
+            b.make_null_move(t)
+            assert_zobrist_parity(b, t)
+            b.unmake_null_move()
+            assert_zobrist_parity(b, t)
+        }
+
+        regicide.core.movegen.gen_legal(b, t, mut list)
+        for i in 0..list.count {
+            b.make_move(t, list.moves[i])
+            assert_zobrist_parity(b, t)
+            if !b.in_check(t) {
+                b.make_null_move(t)
+                assert_zobrist_parity(b, t)
+                b.unmake_null_move()
+                assert_zobrist_parity(b, t)
+            }
+            b.unmake_move()
+            assert_zobrist_parity(b, t)
+        }
+    }
+
+    // Transposition invariance: two distinct move orders reaching the exact same position
+    let seq_a: [str; 4] = ["g1f3", "g8f6", "b1c3", "b8c6"]
+    let seq_b: [str; 4] = ["b1c3", "b8c6", "g1f3", "g8f6"]
+    let ba = regicide.core.board.Board.startpos(t)
+    let bb = regicide.core.board.Board.startpos(t)
+    for i in 0..4 {
+        let .Some(ma) = regicide.core.movegen.parse_uci_move(ba, t, seq_a[i]) else { assert false; return }
+        let .Some(mb) = regicide.core.movegen.parse_uci_move(bb, t, seq_b[i]) else { assert false; return }
+        ba.make_move(t, ma)
+        bb.make_move(t, mb)
+    }
+    assert ba.hash == bb.hash
+    assert ba.pawn_hash == bb.pawn_hash
+    assert ba.w_nonpawn_hash == bb.w_nonpawn_hash
+    assert ba.b_nonpawn_hash == bb.b_nonpawn_hash
+    assert ba.minor_hash == bb.minor_hash
+}
+
+test "property zobrist hash parity across seeded random games and full unwind" {
+    let t = regicide.core.board.Tables.new()
+    let roots: [str; 6] = [
+        regicide.core.types.STARTPOS_FEN,
+        regicide.core.types.KIWIPETE_FEN,
+        "8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1",
+        "r3k2r/Pppp1ppp/1b3nbN/nP6/BBP1P3/q4N2/Pp1P2PP/R2Q1RK1 w kq - 0 1",
+        "rnbq1k1r/pp1Pbppp/2p5/8/2B5/8/PPP1NnPP/RNBQK2R w KQ - 1 8",
+        "r4rk1/1pp1qppp/p1np1n2/2b1p1B1/2B1P1b1/P1NP1N2/1PP1QPPP/R4RK1 w - - 0 10"
+    ]
+
+    let rng: u64 = 0x20B8_1570_9911_44AA
+    let list = regicide.core.types.MoveList.new()
+    let checks: u64 = 0
+
+    for game in 0..30 {
+        let b = regicide.core.board.Board.from_fen(roots[game % 6], t)?
+        assert_zobrist_parity(b, t)
+        let plies: u64 = 0
+        while plies < 45 {
+            regicide.core.movegen.gen_legal(b, t, mut list)
+            if list.count == 0 { break }
+            let mv = list.moves[splitmix64(mut rng) % list.count]
+            b.make_move(t, mv)
+            plies += 1
+            assert_zobrist_parity(b, t)
+            checks += 1
+            // Also verify FEN-reparsed board has identical hashes
+            if (checks & 15) == 0 {
+                let reparsed = regicide.core.board.Board.from_fen(b.to_fen(), t)?
+                assert b.hash == reparsed.hash
+                assert b.pawn_hash == reparsed.pawn_hash
+                assert b.w_nonpawn_hash == reparsed.w_nonpawn_hash
+                assert b.b_nonpawn_hash == reparsed.b_nonpawn_hash
+                assert b.minor_hash == reparsed.minor_hash
+            }
+        }
+        while plies > 0 {
+            b.unmake_move()
+            plies -= 1
+            assert_zobrist_parity(b, t)
+            checks += 1
+        }
+    }
+    assert checks >= 1500
+}
+
+// ============================================================================
+// (c) Incremental NNUE accumulator & evaluation parity
+// ============================================================================
+
+test "invariant nnue incremental accumulator and eval parity across special moves null moves and unmake" {
+    let t = regicide.core.board.Tables.new()
+    let net = regicide.core.nnue.NnueNetwork.seeded_synthetic(0x7777_1337)
+    let st = regicide.core.nnue.NnueStack.new()
+    let list = regicide.core.types.MoveList.new()
+
+    let fens: [str; 5] = [
+        "r3k2r/pppppppp/8/8/8/8/PPPPPPPP/R3K2R w KQkq - 0 1",
+        "r3k2r/pppppppp/8/8/8/8/PPPPPPPP/R3K2R b KQkq - 0 1",
+        "rnbqkbnr/ppp1p1pp/8/3pPp2/8/8/PPPP1PPP/RNBQKBNR w KQkq d6 0 3",
+        "3n3k/4P3/8/8/8/8/4p3/3N3K w - - 0 1",
+        regicide.core.types.KIWIPETE_FEN
+    ]
+
+    for fi in 0..5 {
+        let b = regicide.core.board.Board.from_fen(fens[fi], t)?
+        st.refresh_root(net, b)
+        assert_nnue_acc_and_eval_parity(net, b, mut st, 0)
+
+        regicide.core.movegen.gen_legal(b, t, mut list)
+        for i in 0..list.count {
+            let mv = list.moves[i]
+            st.push_move(b, mv, 0)
+            b.make_move(t, mv)
+            assert_nnue_acc_and_eval_parity(net, b, mut st, 1)
+
+            if !b.in_check(t) {
+                st.push_null(b, 1)
+                b.make_null_move(t)
+                assert_nnue_acc_and_eval_parity(net, b, mut st, 2)
+                b.unmake_null_move()
+            }
+
+            b.unmake_move()
+            // Ply 0 accumulator must remain intact and match scalar refresh after unmake
+            assert_nnue_acc_and_eval_parity(net, b, mut st, 0)
+        }
+    }
+}
+
+test "property nnue incremental accumulator parity with lazy multi-ply skips and full unwind" {
+    let t = regicide.core.board.Tables.new()
+    let net = regicide.core.nnue.NnueNetwork.seeded_synthetic(0xBEEF_4242)
+    let st = regicide.core.nnue.NnueStack.new()
+    let list = regicide.core.types.MoveList.new()
+    let rng: u64 = 0x55AA_33CC_9911_77EE
+
+    let roots: [str; 4] = [
+        regicide.core.types.STARTPOS_FEN,
+        regicide.core.types.KIWIPETE_FEN,
+        "r3k2r/Pppp1ppp/1b3nbN/nP6/BBP1P3/q4N2/Pp1P2PP/R2Q1RK1 w kq - 0 1",
+        "8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1"
+    ]
+
+    let verified: u64 = 0
+    for game in 0..24 {
+        let b = regicide.core.board.Board.from_fen(roots[game % 4], t)?
+        st.refresh_root(net, b)
+        let ply: u64 = 0
+        while ply < 36 {
+            regicide.core.movegen.gen_legal(b, t, mut list)
+            if list.count == 0 { break }
+            let mv = list.moves[splitmix64(mut rng) % list.count]
+            st.push_move(b, mv, ply)
+            b.make_move(t, mv)
+            ply += 1
+            // Skip some plies to force multi-ply lazy accumulator materialization
+            if (ply % 3) == 0 || (ply % 5) == 0 {
+                assert_nnue_acc_and_eval_parity(net, b, mut st, ply)
+                verified += 1
+            }
+        }
+        while ply > 0 {
+            b.unmake_move()
+            ply -= 1
+            assert_nnue_acc_and_eval_parity(net, b, mut st, ply)
+            verified += 1
+        }
+    }
+    assert verified >= 800
+}
+
+// ============================================================================
+// (d) Move-generation safety & terminal mate/stalemate scoring invariants
+// ============================================================================
+
+test "invariant movegen legal moves keep own king safe are unique and match oracle" {
+    let t = regicide.core.board.Tables.new()
+    let fens: [str; 8] = [
+        regicide.core.types.STARTPOS_FEN,
+        regicide.core.types.KIWIPETE_FEN,
+        // Horizontal EP pin
+        "8/8/8/K2pP2r/8/8/8/7k w - d6 0 1",
+        // EP capturing a checking pawn
+        "8/8/8/3pP3/2K5/8/8/7k w - d6 0 1",
+        // Double check (king moves only)
+        "4k3/8/5N2/8/8/8/4R3/4K3 b - - 0 1",
+        // Castling blocked by attacked transit square
+        "r3k2r/8/8/8/8/5r2/8/R3K2R w KQkq - 0 1",
+        // Promotion while in check
+        "3rk3/4P3/8/8/8/8/8/4K3 w - - 0 1",
+        // Pinned pieces in multiple directions
+        "4k3/8/8/1b2r3/8/3N4/4Q3/4K3 w - - 0 1"
+    ]
+
+    let rng: u64 = 0xFACE_B00C_1234_9876
+    let list = regicide.core.types.MoveList.new()
+    let oracle = regicide.core.types.MoveList.new()
+    let checked_moves: u64 = 0
+
+    for fi in 0..8 {
+        let b = regicide.core.board.Board.from_fen(fens[fi], t)?
+        // Check root position + 10 random walk plies per root
+        for _ in 0..11 {
+            regicide.core.movegen.gen_legal(b, t, mut list)
+            regicide.core.movegen.gen_legal_oracle(mut b, t, mut oracle)
+
+            let sf = sorted_move_vec(list)
+            let so = sorted_move_vec(oracle)
+            assert move_vecs_equal(sf, so)
+
+            // Every generated move must be unique
+            for i in 1..sf.len() {
+                assert sf[i] != sf[i - 1]
+            }
+
+            let us = b.side
+            let them = regicide.core.types.flip_color(us)
+            for i in 0..list.count {
+                let mv = list.moves[i]
+                assert mv != regicide.core.types.MOVE_NONE
+                assert regicide.core.movegen.is_legal_move(b, t, mv)
+
+                let from = regicide.core.types.move_from(mv)
+                let to = regicide.core.types.move_to(mv)
+                let moving = b.mailbox[from.to_u64()]
+                assert moving < 12 && regicide.core.types.piece_color(moving) == us
+                let dst = b.mailbox[to.to_u64()]
+                assert dst == regicide.core.types.EMPTY || regicide.core.types.piece_color(dst) == them
+
+                b.make_move(t, mv)
+                // Own king must NOT be attacked after any legal move (verified by both fast and ray oracles)
+                let own_ksq = b.king_sq[us.to_u64()]
+                assert !b.is_sq_attacked(t, own_ksq, them)
+                assert !regicide.core.board.is_sq_attacked_ray(b, t, own_ksq, them, b.occ[2])
+                b.unmake_move()
+                checked_moves += 1
+            }
+
+            if list.count == 0 { break }
+            let pick = splitmix64(mut rng) % list.count
+            b.make_move(t, list.moves[pick])
+        }
+    }
+    assert checked_moves >= 500
+}
+
+test "invariant terminal checkmate and stalemate scoring and mate distance bounds" {
+    let t = regicide.core.board.Tables.new()
+    let tt = regicide.core.tt.TranspositionTable.new_mb(4)
+    let stop_flag = std.sync.Atomic.new(false)
+    let st = regicide.core.search.SearchState.new()
+    let list = regicide.core.types.MoveList.new()
+
+    // 1. Terminal checkmates (Black mated, White mated, and checkmate taking precedence over 50/75-move clock)
+    let mate_fens: [str; 3] = [
+        "7k/6Q1/6K1/8/8/8/8/8 b - - 0 1",
+        "8/8/8/8/8/6k1/6q1/7K w - - 0 1",
+        "7k/6Q1/6K1/8/8/8/8/8 b - - 150 90"
+    ]
+    let mate_winners: [u8; 3] = [
+        regicide.core.types.WHITE,
+        regicide.core.types.BLACK,
+        regicide.core.types.WHITE
+    ]
+    for i in 0..3 {
+        let b = regicide.core.board.Board.from_fen(mate_fens[i], t)?
+        regicide.core.movegen.gen_legal(b, t, mut list)
+        assert list.count == 0
+        assert b.in_check(t)
+        assert regicide.core.movegen.game_status(b, t) == regicide.core.board.GameStatus.Checkmate { winner: mate_winners[i] }
+
+        tt.clear()
+        let res = provide { regicide.core.search.SearchReporter.Null, regicide.core.search.SearchClock.Live } {
+            regicide.core.search.search(mut b, t, mut tt, regicide.core.search.SearchLimits { max_depth: 3 }, [], stop_flag, mut st)
+        }
+        assert res.best_move == regicide.core.types.MOVE_NONE
+        assert res.score == -regicide.core.types.SCORE_MATE
+        assert regicide.core.search.format_uci_score(res.score) == "mate 0"
+    }
+
+    // 2. Terminal stalemates (Black stalemated, White stalemated)
+    let stale_fens: [str; 2] = [
+        "7k/5Q2/6K1/8/8/8/8/8 b - - 0 1",
+        "8/8/8/8/8/6k1/5q2/7K w - - 0 1"
+    ]
+    for i in 0..2 {
+        let b = regicide.core.board.Board.from_fen(stale_fens[i], t)?
+        regicide.core.movegen.gen_legal(b, t, mut list)
+        assert list.count == 0
+        assert !b.in_check(t)
+        assert regicide.core.movegen.game_status(b, t) == regicide.core.board.GameStatus.Stalemate
+
+        tt.clear()
+        let res = provide { regicide.core.search.SearchReporter.Null, regicide.core.search.SearchClock.Live } {
+            regicide.core.search.search(mut b, t, mut tt, regicide.core.search.SearchLimits { max_depth: 3 }, [], stop_flag, mut st)
+        }
+        assert res.best_move == regicide.core.types.MOVE_NONE
+        assert res.score == 0
+        assert regicide.core.search.format_uci_score(res.score) == "cp 0"
+    }
+
+    // 3. Forced mate-in-1 (positive mate score) and getting-mated-in-1 (negative mate score)
+    tt.clear()
+    let m1 = regicide.core.board.Board.from_fen("6k1/5ppp/8/8/8/8/8/4R1K1 w - - 0 1", t)?
+    let rm1 = provide { regicide.core.search.SearchReporter.Null, regicide.core.search.SearchClock.Live } {
+        regicide.core.search.search(mut m1, t, mut tt, regicide.core.search.SearchLimits { max_depth: 3 }, [], stop_flag, mut st)
+    }
+    assert rm1.best_move != regicide.core.types.MOVE_NONE
+    assert rm1.score > regicide.core.types.SCORE_MATE_BOUND && rm1.score < regicide.core.types.SCORE_MATE
+    assert regicide.core.search.format_uci_score(rm1.score) == "mate 1"
+
+    // Black to move, only legal move Kh8 runs into Qg7# (mated in 1)
+    tt.clear()
+    let mated1 = regicide.core.board.Board.from_fen("6k1/8/6K1/8/8/8/5Q2/8 b - - 0 1", t)?
+    let rmated1 = provide { regicide.core.search.SearchReporter.Null, regicide.core.search.SearchClock.Live } {
+        regicide.core.search.search(mut mated1, t, mut tt, regicide.core.search.SearchLimits { max_depth: 3 }, [], stop_flag, mut st)
+    }
+    assert rmated1.best_move != regicide.core.types.MOVE_NONE
+    assert rmated1.score < -regicide.core.types.SCORE_MATE_BOUND && rmated1.score > -regicide.core.types.SCORE_MATE
+    assert regicide.core.search.format_uci_score(rmated1.score) == "mate -1"
+}
+
+// ============================================================================
+// (e) Search/eval bounds, rule-50 checkmate precedence, and MultiPV invariants
+// ============================================================================
+
+priv struct MultiPvCheckState {
+    pub cur_depth: u32
+    pub prev_rank: u64
+    pub prev_score: i32
+    pub seen_moves: Vec<u32>
+}
+
+/// Shareable MultiPV verifier layer: checks rank ordering, score monotonicity,
+/// and strict root-move exclusion on every emitted `SearchInfo`.
+priv layer MultiPvCheckReporter: regicide.core.search.SearchReporter {
+    let st: std.sync.Mutex<MultiPvCheckState> = std.sync.Mutex.new(MultiPvCheckState {
+        cur_depth: 0,
+        prev_rank: 0,
+        prev_score: 0,
+        seen_moves: [],
+    })
+
+    fn report(info: regicide.core.search.SearchInfo) {
+        assert info.rank >= 1
+        assert info.pv.len() >= 1
+        let mv = info.pv[0]
+        assert mv != regicide.core.types.MOVE_NONE
+        st.with { mut s =>
+            if info.depth != s.cur_depth || info.rank == 1 {
+                assert info.rank == 1
+                s.cur_depth = info.depth
+                s.prev_rank = 1
+                s.prev_score = info.score
+                s.seen_moves.clear()
+                s.seen_moves.push(mv)
+            } else {
+                assert info.rank == s.prev_rank + 1
+                assert info.score <= s.prev_score
+                for i in 0..s.seen_moves.len() {
+                    assert s.seen_moves[i] != mv
+                }
+                s.prev_rank = info.rank
+                s.prev_score = info.score
+                s.seen_moves.push(mv)
+            }
+        }
+    }
+}
+
+test "invariant rule50 checkmate takes precedence over 50-move draw at ply > 0" {
+    let t = regicide.core.board.Tables.new()
+    let tt = regicide.core.tt.TranspositionTable.new_mb(4)
+    let stop_flag = std.sync.Atomic.new(false)
+    let st = regicide.core.search.SearchState.new()
+
+    // White to move at halfmove=99: Re8# increments halfmove to 100 AND delivers checkmate at ply=1!
+    // Must be scored as mate 1 (NOT 0 draw) both at depth 1 (qsearch at ply 1) and depth 4 (pvs at ply 1).
+    for d in 1..5 {
+        tt.clear()
+        let b_mate = regicide.core.board.Board.from_fen("6k1/5ppp/8/8/8/8/8/4R1K1 w - - 99 60", t)?
+        let res = provide { regicide.core.search.SearchReporter.Null, regicide.core.search.SearchClock.Live } {
+            regicide.core.search.search(mut b_mate, t, mut tt, regicide.core.search.SearchLimits { max_depth: d.to_u32() }, [], stop_flag, mut st)
+        }
+        assert regicide.core.types.move_to_uci(res.best_move) == "e1e8"
+        assert regicide.core.search.format_uci_score(res.score) == "mate 1"
+    }
+
+    // Contrast: White to move at halfmove=99 with a non-mating check (Black king can evade) -> draw 0 at halfmove 100!
+    // Only legal moves for White are quiet king/rook moves; none deliver mate in 1.
+    tt.clear()
+    let b_draw = regicide.core.board.Board.from_fen("7k/8/8/8/8/8/8/R5K1 w - - 99 60", t)?
+    let r_draw = provide { regicide.core.search.SearchReporter.Null, regicide.core.search.SearchClock.Live } {
+        regicide.core.search.search(mut b_draw, t, mut tt, regicide.core.search.SearchLimits { max_depth: 3 }, [], stop_flag, mut st)
+    }
+    assert r_draw.best_move != regicide.core.types.MOVE_NONE
+    assert r_draw.score == 0
+}
+
+test "invariant extreme NNUE static eval stays strictly inside non-mate score bounds" {
+    let t = regicide.core.board.Tables.new()
+    let tt = regicide.core.tt.TranspositionTable.new_mb(4)
+    let stop_flag = std.sync.Atomic.new(false)
+    let st = regicide.core.search.SearchState.new()
+
+    // Construct a network with extreme output biases that would exceed SCORE_MATE_BOUND if unclamped
+    let net = regicide.core.nnue.NnueNetwork.seeded_synthetic(0xCAFE_9999)
+    for ob in 0..regicide.core.nnue.NUM_OUT_BUCKETS {
+        net.out_biases[ob] = 5_000_000
+    }
+    st.set_nnue(move net)
+
+    let b = regicide.core.board.Board.startpos(t)
+    let res = provide { regicide.core.search.SearchReporter.Null, regicide.core.search.SearchClock.Live } {
+        regicide.core.search.search(mut b, t, mut tt, regicide.core.search.SearchLimits { max_depth: 3 }, [], stop_flag, mut st)
+    }
+    assert res.best_move != regicide.core.types.MOVE_NONE
+    assert res.score < regicide.core.types.SCORE_MATE_BOUND
+    assert res.score > -regicide.core.types.SCORE_MATE_BOUND
+    assert !regicide.core.search.format_uci_score(res.score).starts_with("mate ")
+}
+
+test "invariant multipv exclusion deduplication and clamping when multipv exceeds legal moves" {
+    let t = regicide.core.board.Tables.new()
+    let tt = regicide.core.tt.TranspositionTable.new_mb(4)
+    let stop_flag = std.sync.Atomic.new(false)
+    let st = regicide.core.search.SearchState.new()
+
+    // 1. Position with exactly 3 legal moves for White king (Ka1 -> a2, b1, b2) while requesting MultiPV=10
+    let b = regicide.core.board.Board.from_fen("7k/8/8/8/8/8/8/K7 w - - 0 1", t)?
+    let list = regicide.core.types.MoveList.new()
+    regicide.core.movegen.gen_legal(b, t, mut list)
+    assert list.count == 3
+
+    let res = provide { MultiPvCheckReporter, regicide.core.search.SearchClock.Live } {
+        regicide.core.search.search(mut b, t, mut tt, regicide.core.search.SearchLimits { max_depth: 4, multipv: 10 }, [], stop_flag, mut st)
+    }
+    assert res.depth == 4
+    assert regicide.core.movegen.is_legal_move(b, t, res.best_move)
+
+    // 2. Duplicate searchmoves must be deduplicated cleanly under MultiPV
+    tt.clear()
+    let sp = regicide.core.board.Board.startpos(t)
+    let .Some(e2e4) = regicide.core.movegen.parse_uci_move(sp, t, "e2e4") else { assert false; return }
+    let .Some(d2d4) = regicide.core.movegen.parse_uci_move(sp, t, "d2d4") else { assert false; return }
+    let res2 = provide { MultiPvCheckReporter, regicide.core.search.SearchClock.Live } {
+        regicide.core.search.search(mut sp, t, mut tt, regicide.core.search.SearchLimits { max_depth: 3, multipv: 5 }, [e2e4, d2d4, e2e4, d2d4], stop_flag, mut st)
+    }
+    assert res2.depth == 3
+    assert res2.best_move == e2e4 || res2.best_move == d2d4
+}
