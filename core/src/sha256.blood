@@ -1,0 +1,159 @@
+namespace regicide.core.sha256
+
+/// FIPS 180-4 SHA-256 initial hash values.
+const INIT_H: [u32; 8] = [
+    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+    0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19
+]
+
+/// FIPS 180-4 SHA-256 round constants.
+const K: [u32; 64] = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2
+]
+
+@inline(always)
+@overflow(wrap)
+priv fn rotr32(x: u32, n: u32) -> u32 {
+    (x >> n) | (x << (32 - n))
+}
+
+@overflow(wrap)
+priv fn compress_block(mut state: [u32; 8], block: [u8; 64]) {
+    let w: [u32; 64] = [0; 64]
+    for i in 0..16 {
+        let j = i * 4
+        w[i] = (block[j].to_u32() << 24)
+            | (block[j + 1].to_u32() << 16)
+            | (block[j + 2].to_u32() << 8)
+            | block[j + 3].to_u32()
+    }
+    for i in 16..64 {
+        let s0 = rotr32(w[i - 15], 7) ^ rotr32(w[i - 15], 18) ^ (w[i - 15] >> 3)
+        let s1 = rotr32(w[i - 2], 17) ^ rotr32(w[i - 2], 19) ^ (w[i - 2] >> 10)
+        w[i] = w[i - 16] + s0 + w[i - 7] + s1
+    }
+
+    let a = state[0]
+    let b = state[1]
+    let c = state[2]
+    let d = state[3]
+    let e = state[4]
+    let f = state[5]
+    let g = state[6]
+    let h = state[7]
+
+    for i in 0..64 {
+        let s1 = rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25)
+        let ch = (e & f) ^ ((~e) & g)
+        let temp1 = h + s1 + ch + K[i] + w[i]
+        let s0 = rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22)
+        let maj = (a & b) ^ (a & c) ^ (b & c)
+        let temp2 = s0 + maj
+
+        h = g
+        g = f
+        f = e
+        e = d + temp1
+        d = c
+        c = b
+        b = a
+        a = temp1 + temp2
+    }
+
+    state[0] = state[0] + a
+    state[1] = state[1] + b
+    state[2] = state[2] + c
+    state[3] = state[3] + d
+    state[4] = state[4] + e
+    state[5] = state[5] + f
+    state[6] = state[6] + g
+    state[7] = state[7] + h
+}
+
+/// Compute the 32-byte FIPS 180-4 SHA-256 digest of `data`.
+@overflow(wrap)
+pub fn sha256_bytes(data: [u8]) -> [u8; 32] {
+    let state = INIT_H
+    let n = data.len()
+    let offset: u64 = 0
+    let block: [u8; 64] = [0; 64]
+
+    while offset + 64 <= n {
+        for i in 0..64 {
+            block[i] = data[offset + i]
+        }
+        compress_block(mut state, block)
+        offset += 64
+    }
+
+    let rem = n - offset
+    for i in 0..64 {
+        block[i] = 0
+    }
+    for i in 0..rem {
+        block[i] = data[offset + i]
+    }
+    block[rem] = 0x80
+
+    if rem >= 56 {
+        compress_block(mut state, block)
+        for i in 0..64 {
+            block[i] = 0
+        }
+    }
+
+    let bit_len: u64 = n * 8
+    block[56] = ((bit_len >> 56) & 0xFF).to_u8()
+    block[57] = ((bit_len >> 48) & 0xFF).to_u8()
+    block[58] = ((bit_len >> 40) & 0xFF).to_u8()
+    block[59] = ((bit_len >> 32) & 0xFF).to_u8()
+    block[60] = ((bit_len >> 24) & 0xFF).to_u8()
+    block[61] = ((bit_len >> 16) & 0xFF).to_u8()
+    block[62] = ((bit_len >> 8) & 0xFF).to_u8()
+    block[63] = (bit_len & 0xFF).to_u8()
+    compress_block(mut state, block)
+
+    let digest: [u8; 32] = [0; 32]
+    for i in 0..8 {
+        let word = state[i]
+        digest[i * 4] = ((word >> 24) & 0xFF).to_u8()
+        digest[i * 4 + 1] = ((word >> 16) & 0xFF).to_u8()
+        digest[i * 4 + 2] = ((word >> 8) & 0xFF).to_u8()
+        digest[i * 4 + 3] = (word & 0xFF).to_u8()
+    }
+    digest
+}
+
+priv fn hex_nibble(v: u8) -> u8 {
+    let d = v & 15
+    if d < 10 {
+        '0' + d
+    } else {
+        'a' + (d - 10)
+    }
+}
+
+/// Compute the 64-character lowercase hexadecimal SHA-256 digest of `data`.
+pub fn sha256_hex(data: [u8]) -> str {
+    let digest = sha256_bytes(data)
+    let out = std.bytes.Bytes.with_capacity(64)
+    for i in 0..32 {
+        let b = digest[i]
+        out.push_byte(hex_nibble(b >> 4))
+        out.push_byte(hex_nibble(b & 15))
+    }
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+/// Compute the 64-character lowercase hexadecimal SHA-256 digest of a UTF-8 string.
+pub fn sha256_str_hex(s: str) -> str {
+    let raw: [u8] = s
+    sha256_hex(raw)
+}

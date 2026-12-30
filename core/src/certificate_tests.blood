@@ -1,0 +1,184 @@
+namespace regicide.core.certificate
+
+test "sha256 matches NIST test vectors" {
+    assert regicide.core.sha256.sha256_str_hex("") == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    assert regicide.core.sha256.sha256_str_hex("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    assert regicide.core.sha256.sha256_str_hex("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")
+        == "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+    assert regicide.core.sha256.sha256_str_hex("abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu")
+        == "cf5b16a778af8380036ce59e7b0492370b249b11e8f07a51afac45037afee9d1"
+}
+
+test "certificate rejects Qxd5 blunder counterexample" {
+    let t = regicide.core.board.Tables.new()
+    let fen = "4k3/8/4p3/3p4/8/8/8/3QK3 w - - 0 1"
+    let b = regicide.core.board.Board.from_fen(fen, t)?
+    let out2 = prove_certificate(b, t, fen, "d1d5", 2, DEFAULT_NODE_CAP)
+    match out2 {
+        CertOutcome.NoCertificate { reason } => { assert reason == "none" },
+        _ => { assert false },
+    }
+    let out4 = prove_certificate(b, t, fen, "d1d5", 4, DEFAULT_NODE_CAP)
+    match out4 {
+        CertOutcome.NoCertificate { reason } => { assert reason == "none" },
+        _ => { assert false },
+    }
+}
+
+test "certificate Bxh2 holds at horizon 2 and does not stop early at horizon 4" {
+    let t = regicide.core.board.Tables.new()
+    let fen = "5k2/pp4pp/3bpp2/1P6/8/P2KP3/5PPP/2B5 b - - 0 29"
+    let b = regicide.core.board.Board.from_fen(fen, t)?
+
+    let out2 = prove_certificate(b, t, fen, "d6h2", 2, DEFAULT_NODE_CAP)
+    match out2 {
+        CertOutcome.Certified { json, value } => {
+            assert value == CertValue.Pawns { v: 1 }
+            assert json.contains("\"board\":\"5k2/pp4pp/3bpp2/1P6/8/P2KP3/5PPP/2B5 b - - 0 29\"")
+            assert json.contains("\"horizon\":2")
+            assert json.contains("\"move\":\"d6h2\"")
+            assert json.contains("\"side\":\"black\"")
+            assert json.contains("\"value\":1")
+            assert json.contains("{\"d\":1,\"end\":\"horizon\"}")
+        },
+        _ => { assert false },
+    }
+
+    // Non-terminal lines must continue to ply 4 (never stop early at ply 2): White has a refutation by ply 4.
+    let out4 = prove_certificate(b, t, fen, "d6h2", 4, DEFAULT_NODE_CAP)
+    match out4 {
+        CertOutcome.NoCertificate { reason } => { assert reason == "none" },
+        _ => { assert false },
+    }
+}
+
+test "certificate promotion delta is +8 not +9 and en passant delta is +1" {
+    let t = regicide.core.board.Tables.new()
+
+    // Promotion: a7a8q adds Q - P = 9 - 1 = 8 (strongest ladder rung is 5)
+    let promo_fen = "8/P6k/8/8/8/8/7K/8 w - - 0 1"
+    let bp = regicide.core.board.Board.from_fen(promo_fen, t)?
+    let out_p = prove_certificate(bp, t, promo_fen, "a7a8q", 2, DEFAULT_NODE_CAP)
+    match out_p {
+        CertOutcome.Certified { json, value } => {
+            assert value == CertValue.Pawns { v: 5 }
+            assert json.contains("{\"d\":8,\"end\":\"horizon\"}")
+            assert !json.contains("{\"d\":9,\"end\":\"horizon\"}")
+        },
+        _ => { assert false },
+    }
+
+    // En passant: e5d6 removes enemy pawn (+1)
+    let ep_fen = "4k3/8/8/3pP3/8/8/8/4K3 w - d6 0 2"
+    let be = regicide.core.board.Board.from_fen(ep_fen, t)?
+    let out_e = prove_certificate(be, t, ep_fen, "e5d6", 2, DEFAULT_NODE_CAP)
+    match out_e {
+        CertOutcome.Certified { json, value } => {
+            assert value == CertValue.Pawns { v: 1 }
+            assert json.contains("{\"d\":1,\"end\":\"horizon\"}")
+        },
+        _ => { assert false },
+    }
+}
+
+test "certificate stalemate and 75-move rule fail every value and stalemate takes precedence" {
+    let t = regicide.core.board.Tables.new()
+
+    // Stalemate (f5f7 stalemates Black)
+    let stale_fen = "7k/8/6K1/5Q2/8/8/8/8 w - - 0 1"
+    let bs = regicide.core.board.Board.from_fen(stale_fen, t)?
+    let out_s = prove_certificate(bs, t, stale_fen, "f5f7", 2, DEFAULT_NODE_CAP)
+    match out_s {
+        CertOutcome.NoCertificate { reason } => { assert reason == "none" },
+        _ => { assert false },
+    }
+
+    // Stalemate with halfmove >= 150 still classifies as Stalemate (precedence over seventy_five)
+    let stale150_fen = "7k/5Q2/6K1/8/8/8/8/8 b - - 150 90"
+    let bs150 = regicide.core.board.Board.from_fen(stale150_fen, t)?
+    let empty_list = regicide.core.types.MoveList.new()
+    regicide.core.movegen.gen_legal(bs150, t, mut empty_list)
+    assert empty_list.count == 0
+    assert end_kind_with_count(bs150, t, empty_list.count, regicide.core.types.WHITE) == .Some(LeafEnd.Stalemate)
+
+    // 75-move rule: quiet move increments halfmove from 149 -> 150 with legal replies -> seventy_five fails every value
+    let sf_fen = "3rk3/8/8/8/8/8/8/QQ2K3 w - - 149 90"
+    let bsf = regicide.core.board.Board.from_fen(sf_fen, t)?
+    let out_sf = prove_certificate(bsf, t, sf_fen, "b1b2", 2, DEFAULT_NODE_CAP)
+    match out_sf {
+        CertOutcome.NoCertificate { reason } => { assert reason == "none" },
+        _ => { assert false },
+    }
+
+    // Root already at halfmove >= 150 -> root_terminal
+    let root_sf_fen = "3rk3/8/8/8/8/8/8/QQ2K3 w - - 150 90"
+    let brsf = regicide.core.board.Board.from_fen(root_sf_fen, t)?
+    let out_rsf = prove_certificate(brsf, t, root_sf_fen, "b1b2", 2, DEFAULT_NODE_CAP)
+    match out_rsf {
+        CertOutcome.NoCertificate { reason } => { assert reason == "root_terminal" },
+        _ => { assert false },
+    }
+}
+
+test "certificate nodes 1 returns cap_reached even on mate in 1" {
+    let t = regicide.core.board.Tables.new()
+    let fen = "6k1/5ppp/8/8/8/8/8/4R1K1 w - - 0 1"
+    let b = regicide.core.board.Board.from_fen(fen, t)?
+
+    // With normal cap, e1e8 is certified as mate
+    let ok = prove_certificate(b, t, fen, "e1e8", 2, DEFAULT_NODE_CAP)
+    match ok {
+        CertOutcome.Certified { json, value } => {
+            assert value == CertValue.Mate
+            assert json.contains("\"value\":\"mate\"")
+            assert json.contains("{\"c\":{\"d\":0,\"end\":\"mate\"},\"s\":\"e1e8\"}")
+        },
+        _ => { assert false },
+    }
+
+    // With nodes 1, must return cap_reached (never a partial tree)
+    let capped = prove_certificate(b, t, fen, "e1e8", 2, 1)
+    match capped {
+        CertOutcome.NoCertificate { reason } => { assert reason == "cap_reached" },
+        _ => { assert false },
+    }
+}
+
+test "certificate canonical JSON key order, sorted O-nodes, and exact SHA-256 certificate_id" {
+    let t = regicide.core.board.Tables.new()
+    // White rook takes queen; black rook takes back -> +4 after 2 plies -> strongest rung is 3
+    let fen = "3rk3/8/8/3q4/8/8/8/3RK3 w - - 0 1"
+    let b = regicide.core.board.Board.from_fen(fen, t)?
+    let res = prove_certificate(b, t, fen, "d1d5", 2, DEFAULT_NODE_CAP)
+    match res {
+        CertOutcome.Certified { json, value } => {
+            assert value == CertValue.Pawns { v: 3 }
+            // Verify prefix and certificate_id == sha256("{" + remainder)
+            assert json.starts_with("{\"certificate_id\":\"")
+            let raw: [u8] = json
+            // 19 bytes for `{"certificate_id":"`, 64 bytes hex, 2 bytes `",` => body starts at index 85
+            assert raw.len() > 86
+            let id_buf = std.bytes.Bytes.with_capacity(64)
+            for i in 19..83 {
+                id_buf.push_byte(raw[i])
+            }
+            let claimed_id = std.bytes.Bytes.into_str(move id_buf) ?? ""
+            let body_buf = std.bytes.Bytes.with_capacity(raw.len())
+            body_buf.push_byte('{')
+            for i in 85..raw.len() {
+                body_buf.push_byte(raw[i])
+            }
+            let expected_id = regicide.core.sha256.sha256_hex(body_buf.view_of())
+            assert claimed_id == expected_id
+
+            // Verify canonical key order and settings_sha256
+            assert json.contains("\"settings_sha256\":\"c597eaf1726c9e4b3186fd9692824cf813cf3821b4102d7cd42f334fa0cbf1e2\"")
+            assert json.contains("\"context\":[],\"leaf_rule\":\"held_at_horizon_v0\",\"premises\":[],\"quantifier\":\"every_reply\",\"schema\":\"ecep-certificate-3\"")
+            // Verify O-node replies are sorted ascending: d8a8 before d8b8 before d8d5 before e8d7
+            assert json.contains("{\"o\":[[\"d8a8\",{\"d\":9,\"end\":\"horizon\"}],[\"d8b8\",{\"d\":9,\"end\":\"horizon\"}],[\"d8c8\",{\"d\":9,\"end\":\"horizon\"}],[\"d8d5\",{\"d\":4,\"end\":\"horizon\"}]")
+            // Verify S-node key order: "c" before "s"
+            assert json.contains("]},\"s\":\"d1d5\"}")
+        },
+        _ => { assert false },
+    }
+}

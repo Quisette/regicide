@@ -309,36 +309,67 @@ test "uci MultiPV clamps to legal move count and deduplicates duplicate searchmo
     } }
 }
 
-test "uci witness command emits ecep_witness JSON and witness_done without disrupting search" {
+test "uci certificate command handles valid certs, counterexamples, illegal FENs, nodes 1, and go" {
     provide { std.sys.Host } { provide { std.sys.Stdio.Capture, std.tasks.PoolTasks } {
         let script = "position fen 6k1/5ppp/8/8/8/8/8/4R1K1 w - - 0 1\n"
-        script.push("witness e1e8 2 nodes 10000\n")
-        script.push("position fen 4k3/8/8/3r4/8/8/8/3Q2K1 w - - 0 1\n")
-        script.push("witness d1d5 2\n")
+        script.push("certificate e1e8 2\n")
+        script.push("certificate e1e8 2 nodes 1\n")
+        // Counterexample 1: Qxd5?? blunder -> ecep_no_certificate
+        script.push("position fen 4k3/8/4p3/3p4/8/8/8/3QK3 w - - 0 1\n")
+        script.push("certificate d1d5 4\n")
+        // Counterexample 3: three illegal FENs sent after a valid position -> ecep_error invalid_position
         script.push("position startpos\n")
-        script.push("witness e2e4 2\n")
-        script.push("witness e2e5 2\n")
+        script.push("position fen 4k3/8/8/8/8/8/8/P3K3 w - - 0 1\n")
+        script.push("certificate e2e4 4\n")
+        script.push("position startpos\n")
+        script.push("position fen 8/8/8/8/8/8/8/4K3 w - - 0 1\n")
+        script.push("certificate e2e4 4\n")
+        script.push("position startpos\n")
+        script.push("position fen not a fen\n")
+        script.push("certificate e2e4 4\n")
+        // Trailing garbage on position also invalidates position
+        script.push("position startpos garbage\n")
+        script.push("certificate e2e4 4\n")
+        // Valid position restores certificate and checks argument/horizon/move errors
+        script.push("position startpos\n")
+        script.push("certificate e2e5 4\n")
+        script.push("certificate e2e4 3\n")
+        script.push("certificate e2e4 4 extra\n")
+        script.push("certificate e2e4 4 nodes 0\n")
+        // Subsequent go search works cleanly
         script.push("go depth 2\n")
         std.sys.Stdio.Capture.feed_text(script)
 
         assert run_uci_loop() == 0
         let out = std.sys.Stdio.Capture.stdout_text()?
         let lines = out.lines()
-        let witness_lines: u64 = 0
-        let done_lines: u64 = 0
+        let cert_lines: u64 = 0
+        let no_cert_lines: u64 = 0
+        let err_lines: u64 = 0
+        let invalid_pos_lines: u64 = 0
         for i in 0..lines.len() {
-            if lines[i].starts_with("ecep_witness ") {
-                witness_lines += 1
-            } else if lines[i] == "witness_done" {
-                done_lines += 1
+            if lines[i].starts_with("ecep_certificate ") {
+                cert_lines += 1
+            } else if lines[i].starts_with("ecep_no_certificate ") {
+                no_cert_lines += 1
+            } else if lines[i].starts_with("ecep_error ") {
+                err_lines += 1
+                if lines[i] == "ecep_error invalid_position" {
+                    invalid_pos_lines += 1
+                }
             }
         }
-        assert witness_lines == 4
-        assert done_lines == 4
-        assert out.contains("\"claim_type\":\"forced_mate\"")
-        assert out.contains("\"claim_type\":\"tactical_material_gain\"")
-        assert out.contains("\"claim_type\":\"no_forced_witness\"")
-        assert out.contains("\"error\":\"illegal_move\"")
+        assert cert_lines == 1
+        assert no_cert_lines == 2
+        assert err_lines == 8
+        assert invalid_pos_lines == 4
+        assert out.contains("\"schema\":\"ecep-certificate-3\"")
+        assert out.contains("\"value\":\"mate\"")
+        assert out.contains("ecep_no_certificate cap_reached")
+        assert out.contains("ecep_no_certificate none")
+        assert out.contains("ecep_error illegal_move")
+        assert out.contains("ecep_error invalid_horizon")
+        assert out.contains("ecep_error invalid_arguments")
         assert out.contains("bestmove ")
     } }
 }

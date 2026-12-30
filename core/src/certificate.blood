@@ -1,0 +1,617 @@
+namespace regicide.core.certificate
+
+/// Native `ecep-certificate-3` schema constants for `material_held_after_move`.
+pub const SCHEMA: str = "ecep-certificate-3"
+pub const HEAD_MATERIAL_HELD: str = "material_held_after_move"
+pub const LEAF_RULE: str = "held_at_horizon_v0"
+pub const QUANTIFIER: str = "every_reply"
+pub const SETTINGS_SHA256: str = "c597eaf1726c9e4b3186fd9692824cf813cf3821b4102d7cd42f334fa0cbf1e2"
+
+pub const DEFAULT_NODE_CAP: u64 = 500_000
+pub const MAX_NODE_CAP: u64 = 2_000_000
+pub const SEVENTY_FIVE_CLOCK: u16 = 150
+
+/// Standard pawn-unit piece values matching `mt_rules_v0.json` (P=1, N=3, B=3, R=5, Q=9, K=0).
+const PIECE_VAL: [i32; 6] = [1, 3, 3, 5, 9, 0]
+
+/// Claimed value rung on the `material_held_after_move` ladder.
+@derive(Copy, Eq, Show)
+pub enum CertValue {
+    Mate
+    Pawns { v: i32 }
+}
+
+/// Terminal / horizon leaf kind matching `ecep_mt_check.end_kind`.
+@derive(Copy, Eq, Show)
+pub enum LeafEnd {
+    Horizon
+    Mate
+    SMated
+    Stalemate
+    SeventyFive
+}
+
+/// Kind of node in the arena-stored proof tree.
+@derive(Copy, Eq, Show)
+pub enum NodeKind {
+    SNode
+    ONode
+    Leaf
+}
+
+/// Reply edge `(uci, child_idx)` stored inside an O-node.
+pub struct OEdge {
+    pub uci: str
+    pub child: u64
+}
+
+/// Single node in the proof tree arena.
+pub struct CertNode {
+    pub kind: NodeKind
+    pub s_uci: str
+    pub s_child: u64
+    pub o_edges: Vec<OEdge>
+    pub leaf_end: LeafEnd
+    pub leaf_delta: i32
+}
+
+/// Complete proof tree stored in a flat arena with explicit root index.
+pub struct CertTree {
+    pub nodes: Vec<CertNode>
+    pub root_idx: u64
+}
+
+/// Outcome of a `certificate` query.
+pub enum CertOutcome {
+    Certified {
+        json: str
+        value: CertValue
+    }
+    NoCertificate {
+        reason: str
+    }
+    Error {
+        reason: str
+    }
+}
+
+@derive(Copy)
+priv struct SearchCtx {
+    pub prover: u8
+    pub root_balance: i32
+    pub horizon: u32
+    pub value: CertValue
+    pub node_cap: u64
+    pub nodes: u64
+    pub cap_reached: bool
+}
+
+/// True iff `h` is one of the allowed horizons `{2, 4, 6}` for `material_held_after_move`.
+pub fn is_valid_horizon(h: u64) -> bool {
+    h == 2 || h == 4 || h == 6
+}
+
+/// Clamp `node_cap` to `[1, MAX_NODE_CAP]` so `tree_size <= 2_000_000` (C11b).
+pub fn clamp_node_cap(cap: u64) -> u64 {
+    if cap < 1 {
+        1
+    } else if cap > MAX_NODE_CAP {
+        MAX_NODE_CAP
+    } else {
+        cap
+    }
+}
+
+/// Material balance in pawns (`P=1, N=3, B=3, R=5, Q=9, K=0`) from `perspective`'s point of view.
+pub fn material_balance(b: regicide.core.board.Board, perspective: u8) -> i32 {
+    let us = perspective.to_u64() * 6
+    let them = regicide.core.types.flip_color(perspective).to_u64() * 6
+    let score: i32 = 0
+    for pt in 0..5 {
+        let us_cnt = b.pieces[us + pt].popcount().to_i32()
+        let them_cnt = b.pieces[them + pt].popcount().to_i32()
+        score += (us_cnt - them_cnt) * PIECE_VAL[pt]
+    }
+    score
+}
+
+/// Exact game-end classification matching `ecep_mt_check.end_kind`:
+/// 1. Zero legal moves -> `Mate` (if opponent in check), `SMated` (if prover in check), or `Stalemate`
+///    (takes precedence even when `halfmove >= 150`).
+/// 2. At least one legal move and `halfmove >= 150` -> `SeventyFive`.
+/// 3. Otherwise `.None`.
+pub fn end_kind_with_count(b: regicide.core.board.Board, t: regicide.core.board.Tables, legal_count: u64, prover: u8) -> Option<LeafEnd> {
+    if legal_count == 0 {
+        if b.in_check(t) {
+            if b.side == prover {
+                return .Some(LeafEnd.SMated)
+            }
+            return .Some(LeafEnd.Mate)
+        }
+        return .Some(LeafEnd.Stalemate)
+    }
+    if b.halfmove >= SEVENTY_FIVE_CLOCK {
+        return .Some(LeafEnd.SeventyFive)
+    }
+    .None
+}
+
+/// Exact `meets(end, d, v)` predicate for `held_at_horizon_v0`.
+pub fn meets(end: LeafEnd, d: i32, v: CertValue) -> bool {
+    match end {
+        LeafEnd.Mate => true,
+        LeafEnd.Horizon => match v {
+            CertValue.Mate => false,
+            CertValue.Pawns { v: target } => d >= target,
+        },
+        LeafEnd.SMated | LeafEnd.Stalemate | LeafEnd.SeventyFive => false,
+    }
+}
+
+priv fn leaf_end_str(end: LeafEnd) -> str {
+    match end {
+        LeafEnd.Horizon => "horizon",
+        LeafEnd.Mate => "mate",
+        LeafEnd.SMated => "s_mated",
+        LeafEnd.Stalemate => "stalemate",
+        LeafEnd.SeventyFive => "seventy_five",
+    }
+}
+
+/// Lexicographical ASCII comparison `a < b` for UCI strings.
+priv fn uci_less(a: str, b: str) -> bool {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    let min_len = if ab.len() < bb.len() { ab.len() } else { bb.len() }
+    for i in 0..min_len {
+        if ab[i] != bb[i] {
+            return ab[i] < bb[i]
+        }
+    }
+    ab.len() < bb.len()
+}
+
+/// Sort O-node reply edges in ascending ASCII UCI order (C7).
+priv fn sort_o_edges(mut edges: Vec<OEdge>) {
+    let n = edges.len()
+    if n <= 1 {
+        return
+    }
+    for i in 1..n {
+        let j = i
+        while j > 0 && uci_less(edges[j].uci, edges[j - 1].uci) {
+            let tmp_uci = edges[j].uci.clone()
+            let tmp_child = edges[j].child
+            edges[j].uci = edges[j - 1].uci.clone()
+            edges[j].child = edges[j - 1].child
+            edges[j - 1].uci = tmp_uci
+            edges[j - 1].child = tmp_child
+            j -= 1
+        }
+    }
+}
+
+/// Order moves with captures and promotions first (MVV-LVA) for fail-fast / win-fast search.
+priv fn order_moves(b: regicide.core.board.Board, mut list: regicide.core.types.MoveList) {
+    let n = list.count
+    if n <= 1 {
+        return
+    }
+    let scores: [i32; 256] = [0; 256]
+    for i in 0..n {
+        let mv = list.moves[i]
+        let sc: i32 = 0
+        if regicide.core.types.move_is_promo(mv) {
+            let ppt = regicide.core.types.move_promo_pt(mv).to_u64()
+            sc += 10000 + PIECE_VAL[ppt] * 100
+        }
+        if regicide.core.types.move_is_capture(mv) {
+            let flags = regicide.core.types.move_flags(mv)
+            let victim_val: i32 = if flags == regicide.core.types.FLAG_EP_CAPTURE {
+                PIECE_VAL[0]
+            } else {
+                let to = regicide.core.types.move_to(mv)
+                let cap_p = b.mailbox[to.to_u64()]
+                if cap_p < 12 {
+                    PIECE_VAL[regicide.core.types.piece_type(cap_p).to_u64()]
+                } else {
+                    0
+                }
+            }
+            let from = regicide.core.types.move_from(mv)
+            let att_p = b.mailbox[from.to_u64()]
+            let att_val: i32 = if att_p < 12 {
+                PIECE_VAL[regicide.core.types.piece_type(att_p).to_u64()]
+            } else {
+                0
+            }
+            sc += 5000 + victim_val * 100 - att_val * 10
+        }
+        scores[i] = sc
+    }
+
+    for i in 1..n {
+        let key_mv = list.moves[i]
+        let key_sc = scores[i]
+        let j = i
+        while j > 0 && scores[j - 1] < key_sc {
+            list.moves[j] = list.moves[j - 1]
+            scores[j] = scores[j - 1]
+            j -= 1
+        }
+        list.moves[j] = key_mv
+        scores[j] = key_sc
+    }
+}
+
+priv fn push_leaf(mut nodes: Vec<CertNode>, end: LeafEnd, delta: i32) -> u64 {
+    let idx = nodes.len()
+    nodes.push(CertNode {
+        kind: NodeKind.Leaf,
+        s_uci: "",
+        s_child: 0,
+        o_edges: Vec.with_capacity(0),
+        leaf_end: end,
+        leaf_delta: delta,
+    })
+    idx
+}
+
+/// Recursive boolean strategy search at `ply` (0..=h).
+/// Even ply: S to move (`exists`, constrained to `root_mv` at ply 0).
+/// Odd ply: O to move (`forall`, every legal reply must hold).
+priv fn search_node(
+    mut b: regicide.core.board.Board,
+    t: regicide.core.board.Tables,
+    ply: u32,
+    root_mv: u32,
+    mut ctx: SearchCtx,
+    mut nodes: Vec<CertNode>
+) -> Option<u64> {
+    ctx.nodes += 1
+    if ctx.nodes > ctx.node_cap {
+        ctx.cap_reached = true
+        return .None
+    }
+
+    // At the horizon (even ply == h, so S is to move):
+    // S cannot have mated O on S's turn; any terminal (s_mated, stalemate, seventy_five) fails every value.
+    // Thus a horizon node succeeds iff v is numeric, delta >= v, halfmove < 150, and S has >= 1 legal move.
+    if ply == ctx.horizon {
+        let delta = material_balance(b, ctx.prover) - ctx.root_balance
+        if !meets(LeafEnd.Horizon, delta, ctx.value) {
+            return .None
+        }
+        if b.halfmove >= SEVENTY_FIVE_CLOCK {
+            return .None
+        }
+        let list = regicide.core.types.MoveList.new()
+        regicide.core.movegen.gen_legal(b, t, mut list)
+        if list.count == 0 {
+            return .None
+        }
+        return .Some(push_leaf(mut nodes, LeafEnd.Horizon, delta))
+    }
+
+    let list = regicide.core.types.MoveList.new()
+    regicide.core.movegen.gen_legal(b, t, mut list)
+
+    if end_kind_with_count(b, t, list.count, ctx.prover) is .Some(end) {
+        let delta = material_balance(b, ctx.prover) - ctx.root_balance
+        if meets(end, delta, ctx.value) {
+            return .Some(push_leaf(mut nodes, end, delta))
+        }
+        return .None
+    }
+
+    let s_turn = (ply & 1) == 0
+    if s_turn {
+        if ply == 0 {
+            let saved = nodes.len()
+            b.make_move(t, root_mv)
+            let sub = search_node(mut b, t, 1, root_mv, mut ctx, mut nodes)
+            b.unmake_move()
+            if sub is .Some(cidx) {
+                let idx = nodes.len()
+                nodes.push(CertNode {
+                    kind: NodeKind.SNode,
+                    s_uci: regicide.core.types.move_to_uci(root_mv),
+                    s_child: cidx,
+                    o_edges: Vec.with_capacity(0),
+                    leaf_end: LeafEnd.Horizon,
+                    leaf_delta: 0,
+                })
+                return .Some(idx)
+            }
+            nodes.truncate(saved)
+            return .None
+        }
+
+        order_moves(b, mut list)
+        for i in 0..list.count {
+            if ctx.cap_reached {
+                return .None
+            }
+            let mv = list.moves[i]
+            let saved = nodes.len()
+            b.make_move(t, mv)
+            let sub = search_node(mut b, t, ply + 1, root_mv, mut ctx, mut nodes)
+            b.unmake_move()
+            if sub is .Some(cidx) {
+                let idx = nodes.len()
+                nodes.push(CertNode {
+                    kind: NodeKind.SNode,
+                    s_uci: regicide.core.types.move_to_uci(mv),
+                    s_child: cidx,
+                    o_edges: Vec.with_capacity(0),
+                    leaf_end: LeafEnd.Horizon,
+                    leaf_delta: 0,
+                })
+                return .Some(idx)
+            }
+            nodes.truncate(saved)
+        }
+        return .None
+    }
+
+    // O-node (forall): fail-fast order during search, then sort emitted edges ascending by UCI.
+    order_moves(b, mut list)
+    let saved = nodes.len()
+    let edges: Vec<OEdge> = Vec.with_capacity(list.count)
+    for i in 0..list.count {
+        if ctx.cap_reached {
+            nodes.truncate(saved)
+            return .None
+        }
+        let reply = list.moves[i]
+        b.make_move(t, reply)
+        let sub = search_node(mut b, t, ply + 1, root_mv, mut ctx, mut nodes)
+        b.unmake_move()
+        if sub is .Some(cidx) {
+            edges.push(OEdge {
+                uci: regicide.core.types.move_to_uci(reply),
+                child: cidx,
+            })
+        } else {
+            nodes.truncate(saved)
+            return .None
+        }
+    }
+    sort_o_edges(mut edges)
+    let idx = nodes.len()
+    nodes.push(CertNode {
+        kind: NodeKind.ONode,
+        s_uci: "",
+        s_child: 0,
+        o_edges: edges,
+        leaf_end: LeafEnd.Horizon,
+        leaf_delta: 0,
+    })
+    .Some(idx)
+}
+
+/// Run a single ladder rung search. Returns `(Option<CertTree>, cap_reached)`.
+priv fn prove_rung(
+    board: regicide.core.board.Board,
+    t: regicide.core.board.Tables,
+    root_mv: u32,
+    horizon: u32,
+    value: CertValue,
+    node_cap: u64
+) -> (Option<CertTree>, bool) {
+    let b = board.clone()
+    let prover = b.side
+    let root_balance = material_balance(b, prover)
+    let ctx = SearchCtx {
+        prover,
+        root_balance,
+        horizon,
+        value,
+        node_cap,
+        nodes: 0,
+        cap_reached: false,
+    }
+    let nodes: Vec<CertNode> = Vec.with_capacity(64)
+    let res = search_node(mut b, t, 0, root_mv, mut ctx, mut nodes)
+    if res is .Some(ridx) && !ctx.cap_reached {
+        (.Some(CertTree { nodes, root_idx: ridx }), false)
+    } else {
+        (.None, ctx.cap_reached)
+    }
+}
+
+priv fn push_hex_nibble(mut out: std.bytes.Bytes, v: u8) {
+    let d = v & 15
+    if d < 10 {
+        out.push_byte('0' + d)
+    } else {
+        out.push_byte('a' + (d - 10))
+    }
+}
+
+/// Canonical ASCII JSON string literal matching `json.dumps(..., ensure_ascii=True)`.
+priv fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte('"')
+    let raw: [u8] = s
+    for i in 0..raw.len() {
+        let c = raw[i]
+        if c == '"' {
+            out.push_str("\\\"")
+        } else if c == '\\' {
+            out.push_str("\\\\")
+        } else if c == 8 {
+            out.push_str("\\b")
+        } else if c == 12 {
+            out.push_str("\\f")
+        } else if c == '\n' {
+            out.push_str("\\n")
+        } else if c == '\r' {
+            out.push_str("\\r")
+        } else if c == '\t' {
+            out.push_str("\\t")
+        } else if c < 32 || c >= 127 {
+            out.push_str("\\u00")
+            push_hex_nibble(mut out, c >> 4)
+            push_hex_nibble(mut out, c & 15)
+        } else {
+            out.push_byte(c)
+        }
+    }
+    out.push_byte('"')
+}
+
+/// Serialize a proof tree node in canonical sorted-key JSON:
+/// - S-node: `{"c":<child>,"s":"<uci>"}`
+/// - O-node: `{"o":[["<uci1>",<child1>],...]}`
+/// - Leaf:   `{"d":<signed_int>,"end":"<kind>"}`
+priv fn push_tree_json(tree: CertTree, idx: u64, mut out: std.bytes.Bytes) {
+    let node = tree.nodes[idx]
+    match node.kind {
+        NodeKind.SNode => {
+            out.push_str("{\"c\":")
+            push_tree_json(tree, node.s_child, mut out)
+            out.push_str(",\"s\":")
+            push_json_str(mut out, node.s_uci)
+            out.push_byte('}')
+        },
+        NodeKind.ONode => {
+            out.push_str("{\"o\":[")
+            for i in 0..node.o_edges.len() {
+                if i > 0 {
+                    out.push_byte(',')
+                }
+                out.push_byte('[')
+                push_json_str(mut out, node.o_edges[i].uci)
+                out.push_byte(',')
+                push_tree_json(tree, node.o_edges[i].child, mut out)
+                out.push_byte(']')
+            }
+            out.push_str("]}")
+        },
+        NodeKind.Leaf => {
+            out.push_str("{\"d\":")
+            out.push_i64(node.leaf_delta.to_i64())
+            out.push_str(",\"end\":")
+            push_json_str(mut out, leaf_end_str(node.leaf_end))
+            out.push_byte('}')
+        },
+    }
+}
+
+/// Format a complete `ecep-certificate-3` JSON record with canonical sorted keys and SHA-256 `certificate_id`.
+pub fn format_certificate_json(
+    caller_fen: str,
+    move_uci: str,
+    side_str: str,
+    horizon: u32,
+    value: CertValue,
+    tree: CertTree
+) -> str {
+    let body = std.bytes.Bytes.with_capacity(512)
+    body.push_str("{\"conclusion\":{\"arguments\":{\"board\":")
+    push_json_str(mut body, caller_fen)
+    body.push_str(",\"horizon\":")
+    body.push_u64(horizon.to_u64())
+    body.push_str(",\"move\":")
+    push_json_str(mut body, move_uci)
+    body.push_str(",\"side\":")
+    push_json_str(mut body, side_str)
+    body.push_str(",\"value\":")
+    match value {
+        CertValue.Mate => body.push_str("\"mate\""),
+        CertValue.Pawns { v } => body.push_i64(v.to_i64()),
+    }
+    body.push_str("},\"head\":\"material_held_after_move\",\"rule_version\":0},\"context\":[],\"leaf_rule\":\"held_at_horizon_v0\",\"premises\":[],\"quantifier\":\"every_reply\",\"schema\":\"ecep-certificate-3\",\"settings_sha256\":\"")
+    body.push_str(SETTINGS_SHA256)
+    body.push_str("\",\"status\":\"complete\",\"support_path\":[],\"witness\":{\"tree\":")
+    push_tree_json(tree, tree.root_idx, mut body)
+    body.push_str("}}")
+
+    let body_view = body.view_of()
+    let cert_id = regicide.core.sha256.sha256_hex(body_view)
+
+    let out = std.bytes.Bytes.with_capacity(body_view.len() + 96)
+    out.push_str("{\"certificate_id\":\"")
+    out.push_str(cert_id)
+    out.push_str("\",")
+    // Append body_without_id[1..]
+    for i in 1..body_view.len() {
+        out.push_byte(body_view[i])
+    }
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+/// Produce a native `ecep-certificate-3` record (or `NoCertificate` / `Error`) for
+/// `material_held_after_move` at `(board, move_uci, horizon)` with `node_cap`.
+pub fn prove_certificate(
+    board: regicide.core.board.Board,
+    t: regicide.core.board.Tables,
+    caller_fen: str,
+    move_uci: str,
+    horizon_raw: u64,
+    node_cap_raw: u64
+) -> CertOutcome {
+    if !is_valid_horizon(horizon_raw) {
+        return CertOutcome.Error { reason: "invalid_horizon" }
+    }
+    let horizon = horizon_raw.to_u32()
+    let node_cap = clamp_node_cap(node_cap_raw)
+
+    // Validate move legality first; if root is terminal (0 legal moves or halfmove >= 150),
+    // unparseable/illegal move returns `illegal_move`, otherwise `root_terminal`.
+    let parsed = regicide.core.movegen.parse_uci_move(board, t, move_uci)
+    let .Some(root_mv) = parsed else {
+        return CertOutcome.Error { reason: "illegal_move" }
+    }
+
+    let root_moves = regicide.core.types.MoveList.new()
+    regicide.core.movegen.gen_legal(board, t, mut root_moves)
+    if end_kind_with_count(board, t, root_moves.count, board.side) is .Some(_) {
+        return CertOutcome.NoCertificate { reason: "root_terminal" }
+    }
+
+    let canonical_mv = regicide.core.types.move_to_uci(root_mv)
+    let side_str = if board.side == regicide.core.types.WHITE { "white" } else { "black" }
+
+    // Monotonicity speedup (exact equivalence): screen V = 1 first.
+    let (v1_tree, v1_cap) = prove_rung(board, t, root_mv, horizon, CertValue.Pawns { v: 1 }, node_cap)
+    if v1_tree is .None && !v1_cap {
+        return CertOutcome.NoCertificate { reason: "none" }
+    }
+
+    let any_cap = v1_cap
+
+    // Try stronger rungs strongest-first: mate, 9, 5, 3, 2.
+    let rungs: [CertValue; 5] = [
+        CertValue.Mate,
+        CertValue.Pawns { v: 9 },
+        CertValue.Pawns { v: 5 },
+        CertValue.Pawns { v: 3 },
+        CertValue.Pawns { v: 2 }
+    ]
+
+    for i in 0..5 {
+        let rv = rungs[i]
+        let (tr_opt, hit_cap) = prove_rung(board, t, root_mv, horizon, rv, node_cap)
+        if hit_cap {
+            any_cap = true
+        }
+        if tr_opt is .Some(tr) {
+            let json = format_certificate_json(caller_fen, canonical_mv, side_str, horizon, rv, tr)
+            return CertOutcome.Certified { json, value: rv }
+        }
+    }
+
+    // Fall back to V = 1 if it held.
+    if v1_tree is .Some(tr) {
+        let rv = CertValue.Pawns { v: 1 }
+        let json = format_certificate_json(caller_fen, canonical_mv, side_str, horizon, rv, tr)
+        return CertOutcome.Certified { json, value: rv }
+    }
+
+    if any_cap {
+        CertOutcome.NoCertificate { reason: "cap_reached" }
+    } else {
+        CertOutcome.NoCertificate { reason: "none" }
+    }
+}

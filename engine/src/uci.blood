@@ -191,12 +191,15 @@ priv fn parse_u64_opt(s: str) -> Option<u64> {
     }
 }
 
-/// Parse a `position` command into a fresh Board; returns `.None` on error without mutating caller's board.
-pub fn parse_position(tokens: [str], tables: regicide.core.board.Tables) -> Option<regicide.core.board.Board> {
+/// Parse a `position` command into `(Board, raw_fen)`; returns `.None` on error without mutating caller's board.
+/// Preserves the exact 6 space-separated FEN tokens when `position fen <6 tokens>` has no `moves`
+/// (and `STARTPOS_FEN` for `startpos` with no `moves`), else returns `board.to_fen()`.
+pub fn parse_position(tokens: [str], tables: regicide.core.board.Tables) -> Option<(regicide.core.board.Board, str)> {
     if tokens.len() < 2 {
         return .None
     }
     let idx: u64 = 1
+    let raw_fen = regicide.core.types.STARTPOS_FEN
     let b = if tokens[idx] == "startpos" {
         idx += 1
         regicide.core.board.Board.startpos(tables)
@@ -216,6 +219,7 @@ pub fn parse_position(tokens: [str], tables: regicide.core.board.Tables) -> Opti
         } catch {
             std.Malformed { .. } => { return .None },
         }
+        raw_fen = fen.clone()
         try {
             regicide.core.board.Board.from_fen(fen, tables)?
         } catch {
@@ -236,16 +240,22 @@ pub fn parse_position(tokens: [str], tables: regicide.core.board.Tables) -> Opti
         return .None
     }
 
-    if idx < tokens.len() && tokens[idx] == "moves" {
+    let applied_moves = false
+    if idx < tokens.len() {
+        if tokens[idx] != "moves" {
+            return .None
+        }
         idx += 1
         while idx < tokens.len() {
             let om = regicide.core.movegen.parse_uci_move(b, tables, tokens[idx])
             let .Some(mv) = om else { return .None }
             b.make_move(tables, mv)
+            applied_moves = true
             idx += 1
         }
     }
-    .Some(b)
+    let out_fen = if applied_moves { b.to_fen() } else { raw_fen }
+    .Some((b, out_fen))
 }
 
 /// Parse a `go` command into `SearchLimits` and optional `searchmoves`.
@@ -335,27 +345,47 @@ pub fn parse_go(
     (lim, smoves)
 }
 
-/// Parse a `witness <move> <depth> [nodes <node_cap>]` command.
-pub fn parse_witness(tokens: [str]) -> (str, u64, u64) {
-    let move_uci = if tokens.len() >= 2 { tokens[1].clone() } else { "" }
-    let depth: u64 = if tokens.len() >= 3 {
-        parse_u64_opt(tokens[2]) ?? 1
-    } else {
-        1
+/// Parsed `certificate <move> <horizon> [nodes <cap>]` command arguments.
+pub enum CertParseResult {
+    Ok {
+        move_uci: str
+        horizon: u64
+        node_cap: u64
     }
-    let node_cap: u64 = regicide.core.witness.DEFAULT_NODE_CAP
-    let i: u64 = 3
-    while i < tokens.len() {
-        if tokens[i] == "nodes" && i + 1 < tokens.len() {
-            if parse_u64_opt(tokens[i + 1]) is .Some(n) {
-                node_cap = n
-            }
-            i += 2
-        } else {
-            i += 1
+    InvalidArguments
+    InvalidHorizon
+}
+
+/// Strictly parse `certificate <move> <horizon> [nodes <cap>]`.
+pub fn parse_certificate(tokens: [str]) -> CertParseResult {
+    if tokens.len() != 3 && tokens.len() != 5 {
+        return CertParseResult.InvalidArguments
+    }
+    let node_cap: u64 = if tokens.len() == 5 {
+        if tokens[3] != "nodes" {
+            return CertParseResult.InvalidArguments
         }
+        let .Some(cap) = parse_u64_opt(tokens[4]) else {
+            return CertParseResult.InvalidArguments
+        }
+        if cap < 1 {
+            return CertParseResult.InvalidArguments
+        }
+        cap
+    } else {
+        regicide.core.certificate.DEFAULT_NODE_CAP
     }
-    (move_uci, depth, node_cap)
+    let .Some(horizon) = parse_u64_opt(tokens[2]) else {
+        return CertParseResult.InvalidHorizon
+    }
+    if !regicide.core.certificate.is_valid_horizon(horizon) {
+        return CertParseResult.InvalidHorizon
+    }
+    CertParseResult.Ok {
+        move_uci: tokens[1].clone(),
+        horizon,
+        node_cap,
+    }
 }
 
 priv fn wait_worker_idle(
@@ -463,6 +493,8 @@ priv fn dispatch_line(
     tables: regicide.core.board.Tables,
     init_eval_file: str,
     mut board: regicide.core.board.Board,
+    mut position_valid: bool,
+    mut position_fen: str,
     mut move_overhead_ms: u64,
     mut multipv: u64,
     mut worker_busy: bool,
@@ -510,6 +542,8 @@ priv fn dispatch_line(
     if cmd == "ucinewgame" {
         wait_worker_idle(mut worker_busy, stop_flag, done_ch, true)
         board = regicide.core.board.Board.startpos(tables)
+        position_valid = true
+        position_fen = regicide.core.types.STARTPOS_FEN
         if job_sink.send(WorkerMsg.ClearHash) is .Ok(_) {
             worker_busy = true
             wait_worker_idle(mut worker_busy, stop_flag, done_ch, false)
@@ -518,9 +552,12 @@ priv fn dispatch_line(
     }
     if cmd == "position" {
         wait_worker_idle(mut worker_busy, stop_flag, done_ch, true)
-        if parse_position(tokens, tables) is .Some(nb) {
+        if parse_position(tokens, tables) is .Some((nb, raw_fen)) {
             board = nb
+            position_valid = true
+            position_fen = raw_fen
         } else {
+            position_valid = false
             std.sys.Stdio.eprintln("warn: ignored malformed position command")
         }
         return false
@@ -550,16 +587,48 @@ priv fn dispatch_line(
         wait_worker_idle(mut worker_busy, stop_flag, done_ch, true)
         return false
     }
-    if cmd == "witness" {
+    if cmd == "certificate" {
         wait_worker_idle(mut worker_busy, stop_flag, done_ch, true)
-        let (move_uci, depth, node_cap) = parse_witness(tokens)
-        let res = regicide.core.witness.analyze_witness(board, tables, move_uci, depth, node_cap)
-        let json = regicide.core.witness.format_witness_json(res)
-        let out = std.bytes.Bytes.with_capacity(1024)
-        out.push_str("ecep_witness ")
-        out.push_str(json)
-        out.push_str("\nwitness_done\n")
-        let _ = write_out_line(std.bytes.Bytes.into_str(move out) ?? "witness_done\n")
+        if !position_valid {
+            let _ = write_out_line("ecep_error invalid_position\n")
+            return false
+        }
+        match parse_certificate(tokens) {
+            CertParseResult.InvalidArguments => {
+                let _ = write_out_line("ecep_error invalid_arguments\n")
+            },
+            CertParseResult.InvalidHorizon => {
+                let _ = write_out_line("ecep_error invalid_horizon\n")
+            },
+            CertParseResult.Ok { move_uci, horizon, node_cap } => {
+                let outcome = regicide.core.certificate.prove_certificate(
+                    board, tables, position_fen, move_uci, horizon, node_cap
+                )
+                match outcome {
+                    regicide.core.certificate.CertOutcome.Certified { json, .. } => {
+                        let out = std.bytes.Bytes.with_capacity(json.len() + 32)
+                        out.push_str("ecep_certificate ")
+                        out.push_str(json)
+                        out.push_byte('\n')
+                        let _ = write_out_line(std.bytes.Bytes.into_str(move out) ?? "ecep_error format_failed\n")
+                    },
+                    regicide.core.certificate.CertOutcome.NoCertificate { reason } => {
+                        let out = std.bytes.Bytes.with_capacity(64)
+                        out.push_str("ecep_no_certificate ")
+                        out.push_str(reason)
+                        out.push_byte('\n')
+                        let _ = write_out_line(std.bytes.Bytes.into_str(move out) ?? "ecep_no_certificate none\n")
+                    },
+                    regicide.core.certificate.CertOutcome.Error { reason } => {
+                        let out = std.bytes.Bytes.with_capacity(64)
+                        out.push_str("ecep_error ")
+                        out.push_str(reason)
+                        out.push_byte('\n')
+                        let _ = write_out_line(std.bytes.Bytes.into_str(move out) ?? "ecep_error unknown\n")
+                    },
+                }
+            },
+        }
         return false
     }
     if cmd == "quit" {
@@ -578,6 +647,8 @@ pub fn run_uci_loop() -> u8 needs { std.sys.Stdio, std.sys.Clock, std.sys.Fs, st
 pub fn run_uci_loop_with_eval(init_eval_file: str) -> u8 needs { std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
     let tables = regicide.core.board.Tables.new()
     let board = regicide.core.board.Board.startpos(tables)
+    let position_valid = true
+    let position_fen = regicide.core.types.STARTPOS_FEN
     let move_overhead_ms: u64 = 15
     let multipv: u64 = 1
     let worker_busy = false
@@ -603,7 +674,7 @@ pub fn run_uci_loop_with_eval(init_eval_file: str) -> u8 needs { std.sys.Stdio, 
                 if buf.len() > 0 {
                     let rem = std.text.from_utf8_lossy(buf.view_of())
                     buf.clear()
-                    let _ = dispatch_line(rem, tables, init_eval_file, mut board, mut move_overhead_ms, mut multipv, mut worker_busy, job_sink, done_ch, stop_flag)
+                    let _ = dispatch_line(rem, tables, init_eval_file, mut board, mut position_valid, mut position_fen, mut move_overhead_ms, mut multipv, mut worker_busy, job_sink, done_ch, stop_flag)
                 }
                 break
             }
@@ -617,7 +688,7 @@ pub fn run_uci_loop_with_eval(init_eval_file: str) -> u8 needs { std.sys.Stdio, 
                 let line_end = if nl > 0 && d[nl - 1] == '\r' { nl - 1 } else { nl }
                 let line = std.text.from_utf8_lossy(d[0..line_end])
                 buf.consume(nl + 1)
-                if dispatch_line(line, tables, init_eval_file, mut board, mut move_overhead_ms, mut multipv, mut worker_busy, job_sink, done_ch, stop_flag) {
+                if dispatch_line(line, tables, init_eval_file, mut board, mut position_valid, mut position_fen, mut move_overhead_ms, mut multipv, mut worker_busy, job_sink, done_ch, stop_flag) {
                     quit_now = true
                     break
                 }
