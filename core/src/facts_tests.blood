@@ -1,0 +1,52 @@
+namespace regicide.core.facts
+
+fn words_of(text: str) -> Vec<str> {
+    let raw: [u8] = text
+    let out: Vec<str> = Vec.with_capacity(16)
+    let part = std.bytes.Bytes.with_capacity(16)
+    for i in 0..raw.len() {
+        if raw[i] == ' ' {
+            out.push(std.bytes.Bytes.into_str(move part) ?? "")
+            part = std.bytes.Bytes.with_capacity(16)
+        } else {
+            part.push_byte(raw[i])
+        }
+    }
+    out.push(std.bytes.Bytes.into_str(move part) ?? "")
+    out
+}
+
+test "board statements read the position after or before the move" {
+    let t = regicide.core.board.Tables.new()
+    let b = regicide.core.board.Board.from_fen("4k3/8/8/8/8/8/4n3/R3K3 w - - 0 1", t)?
+    assert check_statement(b, t, "a1a8", words_of("check"))
+    assert !check_statement(b, t, "a1a8", words_of("check before"))
+    assert check_statement(b, t, "a1a8", words_of("check new"))
+    assert !check_statement(b, t, "a1a8", words_of("check not"))
+    assert check_statement(b, t, "a1a8", words_of("piece_on a8 rook white"))
+    assert check_statement(b, t, "a1a8", words_of("piece_on a1 rook white before"))
+    assert check_statement(b, t, "a1a8", words_of("attacks a8 e8"))
+    assert check_statement(b, t, "a1a8", words_of("legal line e8d7"))
+    assert !check_statement(b, t, "a1a8", words_of("legal line e8d8"))
+    assert !check_statement(b, t, "a1a8", words_of("legal"))
+    assert !check_statement(b, t, "a1a8", words_of("unknown not"))
+}
+
+test "a pin needs the king, a better man, or a loose man behind" {
+    let t = regicide.core.board.Tables.new()
+    let b = regicide.core.board.Board.from_fen("4k3/8/2n5/8/8/8/8/4KB2 w - - 0 1", t)?
+    assert check_statement(b, t, "f1b5", words_of("pin b5 c6"))
+    assert !check_statement(b, t, "f1d3", words_of("pin d3 c6"))
+}
+
+test "search statements are settled by certificates" {
+    let t = regicide.core.board.Tables.new()
+    let mate = regicide.core.board.Board.from_fen("6k1/5ppp/8/8/8/8/8/R5K1 w - - 0 1", t)?
+    assert check_statement(mate, t, "a1a8", words_of("mates"))
+    assert check_statement(mate, t, "a1a8", words_of("wins 1"))
+    assert check_statement(mate, t, "a1a8", words_of("outcome white mate 2"))
+    assert !check_statement(mate, t, "g1f2", words_of("mates"))
+    let free = regicide.core.board.Board.from_fen("4k3/8/8/3q4/8/8/8/3RK3 w - - 0 1", t)?
+    assert check_statement(free, t, "d1d5", words_of("wins 5"))
+    assert !check_statement(free, t, "e1e2", words_of("wins 1"))
+}

@@ -1,0 +1,626 @@
+namespace regicide.core.facts
+
+// The statement checks of the Python checker (declared_tests / declared_forced / declared_certifiers / declared_outcome), in the engine.
+// A statement is checked on the position after the played move (or before it), optionally after further moves. A statement that cannot be run is false.
+//   check <move> <type> <args...> [line <uci[+|#]>...] [before] [new] [not]
+// Board types: piece_on <sq> <piece> <color> | attacks|defends|pin|can_move <sq> <sq> | check | mate | legal | open_file <file> | isolated|passed <sq>
+//              rooks_connected <color> | material <color> <diff>
+// Search types: wins <v> | mates | takes_one_of <h> <sq>... | stops_threat <uci> | outcome <color> <1|2|3|5|9|mate> <h>
+
+const MATE: i32 = 100
+const NONE: i32 = -1
+
+priv fn bit(sq: u64) -> u64 {
+    1u64 << sq
+}
+
+priv fn square(s: str) -> Option<u64> {
+    let raw: [u8] = s
+    if raw.len() == 2 && raw[0] >= 'a' && raw[0] <= 'h' && raw[1] >= '1' && raw[1] <= '8' {
+        return .Some(((raw[1] - '1').to_u64() * 8) + (raw[0] - 'a').to_u64())
+    }
+    .None
+}
+
+priv fn piece_kind(s: str) -> u64 {
+    if s == "pawn" { 0 } else if s == "knight" { 1 } else if s == "bishop" { 2 } else if s == "rook" { 3 } else if s == "queen" { 4 } else if s == "king" { 5 } else { 6 }
+}
+
+priv fn color_of(s: str) -> u64 {
+    if s == "white" { 0 } else if s == "black" { 1 } else { 2 }
+}
+
+priv fn number(s: str) -> Option<i32> {
+    let raw: [u8] = s
+    if raw.len() == 0 || raw.len() > 4 {
+        return .None
+    }
+    let negative = raw[0] == '-'
+    let start: u64 = if negative { 1 } else { 0 }
+    if start == raw.len() {
+        return .None
+    }
+    let v: i32 = 0
+    for i in start..raw.len() {
+        if raw[i] < '0' || raw[i] > '9' {
+            return .None
+        }
+        v = v * 10 + (raw[i] - '0').to_i32()
+    }
+    .Some(if negative { 0 - v } else { v })
+}
+
+priv fn man_at(b: regicide.core.board.Board, sq: u64) -> Option<(u64, u64)> {
+    for p in 0..12 {
+        if (b.pieces[p] & bit(sq)) != 0 {
+            return .Some((p / 6, p % 6))
+        }
+    }
+    .None
+}
+
+/// The squares the man on `sq` attacks, own men included (python-chess `Board.attacks`).
+priv fn attacks_of(b: regicide.core.board.Board, t: regicide.core.board.Tables, sq: u64) -> u64 {
+    let .Some((color, kind)) = man_at(b, sq) else {
+        return 0
+    }
+    let s = sq.to_u8()
+    if kind == 0 {
+        t.attacks.pawn(color.to_u8(), s)
+    } else if kind == 1 {
+        t.attacks.knight[sq]
+    } else if kind == 2 {
+        t.attacks.bishop(s, b.occ[2])
+    } else if kind == 3 {
+        t.attacks.rook(s, b.occ[2])
+    } else if kind == 4 {
+        t.attacks.queen(s, b.occ[2])
+    } else {
+        t.attacks.king[sq]
+    }
+}
+
+priv fn legal_count(b: regicide.core.board.Board, t: regicide.core.board.Tables) -> u64 {
+    let list = regicide.core.types.MoveList.new()
+    regicide.core.movegen.gen_legal(b, t, mut list)
+    list.count
+}
+
+priv fn gap(a: u64, c: u64) -> u64 {
+    let af = a % 8
+    let cf = c % 8
+    let ar = a / 8
+    let cr = c / 8
+    let df = if af > cf { af - cf } else { cf - af }
+    let dr = if ar > cr { ar - cr } else { cr - ar }
+    if df > dr { df } else { dr }
+}
+
+priv fn worth(kind: u64) -> u32 {
+    if kind == 0 { 1 } else if kind == 1 || kind == 2 { 3 } else if kind == 3 { 5 } else if kind == 4 { 9 } else { 100 }
+}
+
+/// `board_rules.pins`: a line piece, one enemy man, and behind it the enemy king, a man worth more, or an undefended man.
+priv fn pins(b: regicide.core.board.Board, t: regicide.core.board.Tables, pinner: u64, pinned: u64) -> bool {
+    let .Some((color, kind)) = man_at(b, pinner) else {
+        return false
+    }
+    if kind != 2 && kind != 3 && kind != 4 {
+        return false
+    }
+    if (attacks_of(b, t, pinner) & bit(pinned)) == 0 {
+        return false
+    }
+    let .Some((xc, xk)) = man_at(b, pinned) else {
+        return false
+    }
+    if xc == color {
+        return false
+    }
+    let line = t.attacks.line_bb(pinner.to_u8(), pinned.to_u8())
+    let behind: u64 = 64
+    for s in 0..64 {
+        if (line & bit(s) & b.occ[2]) == 0 {
+            continue
+        }
+        if gap(pinner, s) > gap(pinner, pinned) && gap(pinned, s) < gap(pinner, s) {
+            if behind == 64 || gap(pinned, s) < gap(pinned, behind) {
+                behind = s
+            }
+        }
+    }
+    if behind == 64 {
+        return false
+    }
+    let .Some((yc, yk)) = man_at(b, behind) else {
+        return false
+    }
+    if yc != xc || (t.attacks.between_bb(pinned.to_u8(), behind.to_u8()) & b.occ[2]) != 0 {
+        return false
+    }
+    worth(yk) > worth(xk) || !b.is_sq_attacked(t, behind.to_u8(), yc.to_u8())
+}
+
+priv fn file_mask(f: u64) -> u64 {
+    0x0101010101010101u64 << f
+}
+
+/// One board statement on one position. `.None`: it cannot be read.
+priv fn fact(mut b: regicide.core.board.Board, t: regicide.core.board.Tables, args: Vec<str>) -> Option<bool> {
+    let kind = args[0].clone()
+    let n = args.len()
+    if kind == "check" {
+        return .Some(b.in_check(t))
+    }
+    if kind == "mate" {
+        return .Some(b.in_check(t) && legal_count(b, t) == 0)
+    }
+    if kind == "open_file" && n == 2 {
+        let raw: [u8] = args[1]
+        if raw.len() != 1 || raw[0] < 'a' || raw[0] > 'h' {
+            return .None
+        }
+        return .Some(((b.pieces[0] | b.pieces[6]) & file_mask((raw[0] - 'a').to_u64())) == 0)
+    }
+    if kind == "rooks_connected" && n == 2 {
+        let c: u64 = if args[1] == "white" { 0 } else { 1 }
+        let rooks = b.pieces[c * 6 + 3]
+        if rooks.popcount() != 2 {
+            return .Some(false)
+        }
+        let first: u64 = 64
+        let second: u64 = 64
+        for s in 0..64 {
+            if (rooks & bit(s)) != 0 {
+                if first == 64 { first = s } else { second = s }
+            }
+        }
+        return .Some((attacks_of(b, t, first) & bit(second)) != 0)
+    }
+    if kind == "material" && n == 3 {
+        let c = color_of(args[1])
+        let .Some(diff) = number(args[2]) else {
+            return .None
+        }
+        if c == 2 {
+            return .None
+        }
+        return .Some(regicide.core.certificate.material_balance(b, c.to_u8()) == diff)
+    }
+    if n < 2 {
+        return .None
+    }
+    let .Some(a) = square(args[1]) else {
+        return .None
+    }
+    if kind == "piece_on" && n == 4 {
+        let .Some((c, k)) = man_at(b, a) else {
+            return .Some(false)
+        }
+        let want: u64 = if args[3] == "white" { 0 } else { 1 }
+        return .Some(k == piece_kind(args[2]) && c == want)
+    }
+    if kind == "isolated" || kind == "passed" {
+        let .Some((c, k)) = man_at(b, a) else {
+            return .Some(false)
+        }
+        if k != 0 {
+            return .Some(false)
+        }
+        let f = a % 8
+        let r = a / 8
+        if kind == "isolated" {
+            let near = (if f > 0 { file_mask(f - 1) } else { 0 }) | (if f < 7 { file_mask(f + 1) } else { 0 })
+            return .Some((b.pieces[c * 6] & near) == 0)
+        }
+        let enemy = b.pieces[(1 - c) * 6]
+        for s in 0..64 {
+            if (enemy & bit(s)) == 0 {
+                continue
+            }
+            let near = (s % 8) + 1 >= f && (s % 8) <= f + 1
+            let ahead = if c == 0 { s / 8 > r } else { s / 8 < r }
+            if near && ahead {
+                return .Some(false)
+            }
+        }
+        return .Some(true)
+    }
+    if n != 3 {
+        return .None
+    }
+    let .Some(c) = square(args[2]) else {
+        return .None
+    }
+    if kind == "attacks" || kind == "defends" {
+        let .Some((color, _)) = man_at(b, a) else {
+            return .Some(false)
+        }
+        if (attacks_of(b, t, a) & bit(c)) == 0 {
+            return .Some(false)
+        }
+        let same = if man_at(b, c) is .Some((other, _)) { other == color } else { false }
+        return .Some(if kind == "defends" { same } else { !same })
+    }
+    if kind == "pin" {
+        return .Some(pins(b, t, a, c))
+    }
+    if kind == "can_move" {
+        let d = b.clone()
+        if man_at(d, a) is .Some((color, _)) {
+            if color.to_u8() != d.side {
+                if d.in_check(t) {
+                    return .Some(false)
+                }
+                d.make_null_move(t)
+            }
+        }
+        let list = regicide.core.types.MoveList.new()
+        regicide.core.movegen.gen_legal(d, t, mut list)
+        for i in 0..list.count {
+            let mv = list.moves[i]
+            if regicide.core.types.move_from(mv).to_u64() == a && regicide.core.types.move_to(mv).to_u64() == c {
+                return .Some(true)
+            }
+        }
+        return .Some(false)
+    }
+    .None
+}
+
+/// Play `uci` (with an optional `+`/`#` that must then hold) on `b`; false when it cannot.
+priv fn play(mut b: regicide.core.board.Board, t: regicide.core.board.Tables, token: str) -> bool {
+    let raw: [u8] = token
+    let len = raw.len()
+    let mark: u8 = if len > 0 && (raw[len - 1] == '+' || raw[len - 1] == '#') { raw[len - 1] } else { 0 }
+    let wanted = if mark == 0 { len } else { len - 1 }
+    let list = regicide.core.types.MoveList.new()
+    regicide.core.movegen.gen_legal(b, t, mut list)
+    for i in 0..list.count {
+        let mv = list.moves[i]
+        let text = regicide.core.types.move_to_uci(mv)
+        let other: [u8] = text
+        if other.len() != wanted {
+            continue
+        }
+        let same = true
+        for k in 0..wanted {
+            if other[k] != raw[k] {
+                same = false
+            }
+        }
+        if !same {
+            continue
+        }
+        b.make_move(t, mv)
+        if mark == '+' && !b.in_check(t) {
+            return false
+        }
+        if mark == '#' && !(b.in_check(t) && legal_count(b, t) == 0) {
+            return false
+        }
+        return true
+    }
+    false
+}
+
+/// The strongest certified value of `uci` at horizon `h`: MATE, the points, or NONE.
+priv fn certified(b: regicide.core.board.Board, t: regicide.core.board.Tables, uci: str, h: u64) -> i32 {
+    let fen = b.to_fen()
+    let outcome = regicide.core.certificate.prove_certificate(b, t, fen, uci, h, regicide.core.certificate.DEFAULT_NODE_CAP)
+    match outcome {
+        regicide.core.certificate.CertOutcome.Certified { value, .. } => {
+            match value {
+                regicide.core.certificate.CertValue.Mate => MATE,
+                regicide.core.certificate.CertValue.Pawns { v } => v,
+            }
+        },
+        regicide.core.certificate.CertOutcome.NoCertificate { .. } => NONE,
+        regicide.core.certificate.CertOutcome.Error { .. } => NONE,
+    }
+}
+
+priv fn gain_of(b: regicide.core.board.Board, mv: u32) -> i32 {
+    let taken: i32 = if !regicide.core.types.move_is_capture(mv) {
+        0
+    } else if regicide.core.types.move_flags(mv) == regicide.core.types.FLAG_EP_CAPTURE {
+        1
+    } else if man_at(b, regicide.core.types.move_to(mv).to_u64()) is .Some((_, k)) {
+        if k == 5 { 0 } else { worth(k).to_i32() }
+    } else {
+        0
+    }
+    let promo: i32 = if regicide.core.types.move_is_promo(mv) { worth(regicide.core.types.move_promo_pt(mv).to_u64()).to_i32() - 1 } else { 0 }
+    taken + promo
+}
+
+/// Whether `mv` is certified (horizon 2 or 4) for mate or at least `at_least` points.
+priv fn forces(b: regicide.core.board.Board, t: regicide.core.board.Tables, uci: str, at_least: i32) -> bool {
+    for k in 1..3 {
+        let v = certified(b, t, uci, k * 2)
+        if v == MATE || (v != NONE && v >= at_least) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn wins_or_mates(board: regicide.core.board.Board, t: regicide.core.board.Tables, root_uci: str, line: Vec<str>, need: Option<i32>) -> bool {
+    let root = board.clone()
+    let claimant_board = board.clone()
+    let last = root_uci.clone()
+    if line.len() > 0 {
+        if !play(mut claimant_board, t, root_uci) {
+            return false
+        }
+        for i in 0..(line.len() - 1) {
+            if !play(mut claimant_board, t, line[i].clone()) {
+                return false
+            }
+        }
+        let tail: [u8] = line[line.len() - 1]
+        let marked = tail[tail.len() - 1] == '+' || tail[tail.len() - 1] == '#'
+        let text = std.bytes.Bytes.with_capacity(8)
+        for k in 0..(if marked { tail.len() - 1 } else { tail.len() }) {
+            text.push_byte(tail[k])
+        }
+        last = std.bytes.Bytes.into_str(move text) ?? ""
+    }
+    let side = claimant_board.side
+    let gained = regicide.core.certificate.material_balance(claimant_board, side) - regicide.core.certificate.material_balance(root, side)
+    for k in 1..4 {
+        let v = certified(claimant_board, t, last, k * 2)
+        if v == NONE {
+            continue
+        }
+        if v == MATE {
+            return true
+        }
+        if need is .Some(n) {
+            if v + gained >= n && n >= 1 {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn takes_one_of(board: regicide.core.board.Board, t: regicide.core.board.Tables, root_uci: str, args: Vec<str>) -> bool {
+    if args.len() < 3 {
+        return false
+    }
+    let .Some(limit) = number(args[1]) else {
+        return false
+    }
+    if limit != 2 && limit != 4 && limit != 6 && limit != 8 {
+        return false
+    }
+    let marks: u64 = 0
+    for i in 2..args.len() {
+        let .Some(s) = square(args[i]) else {
+            return false
+        }
+        marks = marks | bit(s)
+    }
+    for k in 1..5 {
+        let h = (k * 2).to_u32()
+        if h.to_i32() > limit {
+            break
+        }
+        let got = regicide.core.claims.prove_claim(board, t, root_uci, regicide.core.claims.TAKE, h, marks, regicide.core.claims.DEFAULT_NODE_CAP, false)
+        if got is regicide.core.claims.ClaimOutcome.Proved { .. } {
+            return true
+        }
+    }
+    false
+}
+
+priv fn stops_threat(board: regicide.core.board.Board, t: regicide.core.board.Tables, root_uci: str, threat: str) -> bool {
+    let root = board.clone()
+    if root.in_check(t) {
+        return false
+    }
+    let .Some(mv) = regicide.core.movegen.parse_uci_move(root, t, root_uci) else {
+        return false
+    }
+    let passed = board.clone()
+    passed.make_null_move(t)
+    let .Some(_) = regicide.core.movegen.parse_uci_move(passed, t, threat) else {
+        return false
+    }
+    if !forces(passed, t, threat, 1) {
+        return false
+    }
+    let gain = gain_of(root, mv)
+    let after = board.clone()
+    after.make_move(t, mv)
+    if regicide.core.movegen.parse_uci_move(after, t, threat) is .Some(_) {
+        if forces(after, t, threat, gain + 1) {
+            return false
+        }
+    }
+    let list = regicide.core.types.MoveList.new()
+    regicide.core.movegen.gen_legal(after, t, mut list)
+    for i in 0..list.count {
+        let reply = regicide.core.types.move_to_uci(list.moves[i])
+        for k in 1..3 {
+            let v = certified(after, t, reply, k * 2)
+            if v == MATE || (v != NONE && v - gain >= 1) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn outcome(board: regicide.core.board.Board, t: regicide.core.board.Tables, root_uci: str, args: Vec<str>, line: Vec<str>) -> bool {
+    if args.len() != 4 {
+        return false
+    }
+    let color = color_of(args[1])
+    let mate_only = args[2] == "mate"
+    let gain: i32 = if mate_only { 0 } else { number(args[2]) ?? 0 }
+    let h: i32 = number(args[3]) ?? 0
+    if color == 2 || !(mate_only || gain == 1 || gain == 2 || gain == 3 || gain == 5 || gain == 9) || !(h == 2 || h == 4 || h == 6) {
+        return false
+    }
+    let root = board.clone()
+    let current = board.clone()
+    let before = board.clone()
+    if !play(mut current, t, root_uci) {
+        return false
+    }
+    let last = root_uci.clone()
+    for i in 0..line.len() {
+        before = current.clone()
+        if !play(mut current, t, line[i]) {
+            return false
+        }
+        let raw: [u8] = line[i]
+        let len = if raw[raw.len() - 1] == '+' || raw[raw.len() - 1] == '#' { raw.len() - 1 } else { raw.len() }
+        let text = std.bytes.Bytes.with_capacity(8)
+        for k in 0..len {
+            text.push_byte(raw[k])
+        }
+        last = std.bytes.Bytes.into_str(move text) ?? ""
+    }
+    let mine = before.side.to_u64() == color
+    let position = if mine { before.clone() } else { current.clone() }
+    let moves: Vec<str> = Vec.with_capacity(48)
+    if mine {
+        moves.push(last.clone())
+    } else {
+        let list = regicide.core.types.MoveList.new()
+        regicide.core.movegen.gen_legal(position, t, mut list)
+        for i in 0..list.count {
+            moves.push(regicide.core.types.move_to_uci(list.moves[i]))
+        }
+    }
+    let banked = regicide.core.certificate.material_balance(position, color.to_u8()) - regicide.core.certificate.material_balance(root, color.to_u8())
+    for k in 1..4 {
+        let depth = k * 2
+        if depth.to_i32() > h {
+            break
+        }
+        for i in 0..moves.len() {
+            let v = certified(position, t, moves[i].clone(), depth)
+            if v == NONE {
+                continue
+            }
+            if v == MATE || (!mate_only && v >= 1 && v + banked >= gain) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// `words` are the statement's words: type and arguments, then `line ...`, `before`, `new`, `not`.
+pub fn check_statement(board: regicide.core.board.Board, t: regicide.core.board.Tables, root_uci: str, words: Vec<str>) -> bool {
+    let args: Vec<str> = Vec.with_capacity(8)
+    let line: Vec<str> = Vec.with_capacity(8)
+    let in_line = false
+    let before = false
+    let fresh = false
+    let negated = false
+    for i in 0..words.len() {
+        let w = words[i].clone()
+        if w == "line" {
+            in_line = true
+        } else if w == "before" {
+            before = true
+            in_line = false
+        } else if w == "new" {
+            fresh = true
+            in_line = false
+        } else if w == "not" {
+            negated = true
+            in_line = false
+        } else if in_line {
+            line.push(w)
+        } else {
+            args.push(w)
+        }
+    }
+    if args.len() == 0 || regicide.core.movegen.parse_uci_move(board, t, root_uci) is .None {
+        return false
+    }
+    let kind = args[0].clone()
+    if kind == "wins" {
+        let need: i32 = if args.len() == 2 { number(args[1]) ?? 0 } else { 1 }
+        return wins_or_mates(board, t, root_uci, drop_first(line, root_uci), .Some(need))
+    }
+    if kind == "mates" {
+        return wins_or_mates(board, t, root_uci, drop_first(line, root_uci), .None)
+    }
+    if kind == "takes_one_of" {
+        return takes_one_of(board, t, root_uci, args)
+    }
+    if kind == "stops_threat" {
+        if args.len() != 2 {
+            return false
+        }
+        return stops_threat(board, t, root_uci, args[1].clone())
+    }
+    if kind == "outcome" {
+        return outcome(board, t, root_uci, args, line)
+    }
+    let had_line = line.len() > 0
+    let b = board.clone()
+    if !before && !play(mut b, t, root_uci) {
+        return false
+    }
+    let rest = if before { line } else { drop_first(line, root_uci) }
+    for i in 0..rest.len() {
+        if !play(mut b, t, rest[i]) {
+            return false
+        }
+    }
+    let now: bool = if kind == "legal" {
+        had_line
+    } else {
+        let .Some(value) = fact(mut b, t, args) else {
+            return false
+        }
+        value
+    }
+    if negated {
+        return !now
+    }
+    if fresh && now {
+        if kind == "legal" {
+            return false
+        }
+        let p = board.clone()
+        let .Some(old) = fact(mut p, t, args) else {
+            return false
+        }
+        return !old
+    }
+    now
+}
+
+/// The line without a leading copy of the played move.
+priv fn drop_first(line: Vec<str>, root_uci: str) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(line.len())
+    for i in 0..line.len() {
+        if i == 0 {
+            let raw: [u8] = line[0]
+            let len = if raw.len() > 0 && (raw[raw.len() - 1] == '+' || raw[raw.len() - 1] == '#') { raw.len() - 1 } else { raw.len() }
+            let other: [u8] = root_uci
+            let same = len == other.len()
+            if same {
+                for k in 0..len {
+                    if raw[k] != other[k] {
+                        same = false
+                    }
+                }
+            }
+            if same {
+                continue
+            }
+        }
+        out.push(line[i].clone())
+    }
+    out
+}

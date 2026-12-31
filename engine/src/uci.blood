@@ -739,6 +739,25 @@ priv fn dispatch_line(
         let _ = write_out_line(std.bytes.Bytes.into_str(move out) ?? "ecep_error format_failed\n")
         return false
     }
+    if cmd == "check" {
+        wait_worker_idle(mut worker_busy, stop_flag, done_ch, true)
+        if !position_valid {
+            let _ = write_out_line("ecep_error invalid_position\n")
+            return false
+        }
+        // check <move> <type> <args...> [line <uci>...] [before] [new] [not]
+        if tokens.len() < 3 {
+            let _ = write_out_line("ecep_error invalid_arguments\n")
+            return false
+        }
+        let words: Vec<str> = Vec.with_capacity(tokens.len())
+        for i in 2..tokens.len() {
+            words.push(tokens[i].clone())
+        }
+        let held = regicide.core.facts.check_statement(board, tables, tokens[1].clone(), words)
+        let _ = write_out_line(if held { "ecep_check true\n" } else { "ecep_check false\n" })
+        return false
+    }
     if cmd == "threat" {
         wait_worker_idle(mut worker_busy, stop_flag, done_ch, true)
         if !position_valid {
