@@ -688,13 +688,14 @@ priv fn dispatch_line(
         }
         return false
     }
-    if cmd == "claim" {
+    if cmd == "claim" || cmd == "refute" {
         wait_worker_idle(mut worker_busy, stop_flag, done_ch, true)
         if !position_valid {
             let _ = write_out_line("ecep_error invalid_position\n")
             return false
         }
-        // claim <move> <horizon> <take|promote|noqueens|draw> [square ...]
+        // claim|refute <move> <horizon> <take|promote|noqueens|draw> [square ...]
+        let refute = cmd == "refute"
         let out = std.bytes.Bytes.with_capacity(256)
         if tokens.len() < 4 {
             out.push_str("ecep_error invalid_arguments")
@@ -718,14 +719,14 @@ priv fn dispatch_line(
             if bad {
                 out.push_str("ecep_error invalid_arguments")
             } else {
-                match regicide.core.claims.prove_claim(board, tables, tokens[1], kind, horizon.to_u32(), marks, regicide.core.claims.DEFAULT_NODE_CAP) {
+                match regicide.core.claims.prove_claim(board, tables, tokens[1], kind, horizon.to_u32(), marks, regicide.core.claims.DEFAULT_NODE_CAP, refute) {
                     regicide.core.claims.ClaimOutcome.Proved { json } => {
-                        out.push_str("ecep_claim ")
+                        out.push_str(if refute { "ecep_refutation " } else { "ecep_claim " })
                         out.push_str(json)
                     },
                     regicide.core.claims.ClaimOutcome.NoClaim { reason } => {
-                        out.push_str("ecep_no_claim ")
-                        out.push_str(reason)
+                        out.push_str(if refute { "ecep_no_refutation " } else { "ecep_no_claim " })
+                        out.push_str(if refute && reason == "none" { "holds" } else { reason })
                     },
                     regicide.core.claims.ClaimOutcome.Error { reason } => {
                         out.push_str("ecep_error ")

@@ -3,6 +3,7 @@ namespace regicide.core.claims
 // Forced claims beyond material held and mate (`ecep-claim-2`): take a named man, promote a named pawn, leave no queens, force a draw.
 // A certificate is a strategy tree: {"o": every legal reply}, {"s": move, "c": sub} for the claimant, {"end": ...} for a leaf.
 // The claimant plays the root move (ply 1); the horizon is even, so the opponent has the last word.
+// A refutation is the same tree with the roles swapped: {"o": every try of the claimant}, {"s": the opponent's answer}.
 
 pub const DEFAULT_NODE_CAP: u64 = 2_000_000
 pub const MAX_NODE_CAP: u64 = 5_000_000
@@ -35,6 +36,7 @@ priv struct Ctx {
     pub cap: u64
     pub nodes: u64
     pub cap_reached: bool
+    pub refute: bool
 }
 
 priv fn bit(sq: u64) -> u64 {
@@ -150,37 +152,48 @@ priv fn search(
     let list = regicide.core.types.MoveList.new()
     regicide.core.movegen.gen_legal(b, t, mut list)
     if list.count == 0 {
-        let good = if b.in_check(t) { b.side != ctx.side && ctx.kind != DRAW } else { ctx.kind == DRAW }
-        if good {
+        let met = if b.in_check(t) { b.side != ctx.side && ctx.kind != DRAW } else { ctx.kind == DRAW }
+        if met != ctx.refute {
             return .Some(leaf(mut nodes, 3))
         }
         return .None
     }
     if ctx.kind == DRAW {
         if side_cannot_mate(b, 0) && side_cannot_mate(b, 1) {
+            if ctx.refute {
+                return .None
+            }
             return .Some(leaf(mut nodes, 3))
         }
         for i in 0..seen.len() {
             if seen[i] == b.hash {
+                if ctx.refute {
+                    return .None
+                }
                 return .Some(leaf(mut nodes, 4))
             }
         }
         if ply >= ctx.horizon {
+            if ctx.refute {
+                return .Some(leaf(mut nodes, 2))
+            }
             return .None
         }
     } else if ply >= ctx.horizon {
-        if holds_at_horizon(b, ctx, marks, taken) {
+        if holds_at_horizon(b, ctx, marks, taken) != ctx.refute {
             return .Some(leaf(mut nodes, 2))
         }
         return .None
     }
 
     let mine = b.side == ctx.side
+    // The side that needs only one move: the claimant in a proof, the opponent in a refutation.
+    let chooser = mine != ctx.refute
     let seen_len = seen.len()
     if ctx.kind == DRAW {
         seen.push(b.hash)
     }
-    let edges: Vec<regicide.core.certificate.OEdge> = Vec.with_capacity(if mine { 0 } else { list.count })
+    let edges: Vec<regicide.core.certificate.OEdge> = Vec.with_capacity(if chooser { 0 } else { list.count })
     let saved = nodes.len()
     // Two passes: captures, promotions and the claimant's checks first (they cut off and prove soonest), then the rest.
     for pass in 0..2 {
@@ -206,14 +219,14 @@ priv fn search(
             let sub = search(mut b, t, ply + 1, next, now_taken, mut seen, mut ctx, mut nodes)
             b.unmake_move()
             if sub is .Some(cidx) {
-                if mine {
+                if chooser {
                     seen.truncate(seen_len)
                     return .Some(push_node(mut nodes, 0, regicide.core.types.move_to_uci(mv), cidx, Vec.with_capacity(0)))
                 }
                 edges.push(regicide.core.certificate.OEdge { uci: regicide.core.types.move_to_uci(mv), child: cidx })
             } else {
                 nodes.truncate(before)
-                if !mine {
+                if !chooser {
                     nodes.truncate(saved)
                     seen.truncate(seen_len)
                     return .None
@@ -222,7 +235,7 @@ priv fn search(
         }
     }
     seen.truncate(seen_len)
-    if mine {
+    if chooser {
         return .None
     }
     .Some(push_node(mut nodes, 1, "", 0, edges))
@@ -266,7 +279,8 @@ pub fn prove_claim(
     kind: u8,
     horizon: u32,
     marks: u64,
-    node_cap: u64
+    node_cap: u64,
+    refute: bool
 ) -> ClaimOutcome {
     if !(horizon == 2 || horizon == 4 || horizon == 6 || horizon == 8 || horizon == 10) {
         return ClaimOutcome.Error { reason: "invalid_horizon" }
@@ -279,7 +293,7 @@ pub fn prove_claim(
     let side = b.side
     let base = regicide.core.certificate.material_balance(b, side)
     let cap = if node_cap > MAX_NODE_CAP { MAX_NODE_CAP } else { node_cap }
-    let ctx = Ctx { kind, horizon, side, base, cap, nodes: 0, cap_reached: false }
+    let ctx = Ctx { kind, horizon, side, base, cap, nodes: 0, cap_reached: false, refute }
     b.make_move(t, mv)
     let them = regicide.core.types.flip_color(side).to_u64()
     if kind == TAKE {
