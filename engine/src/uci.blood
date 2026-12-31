@@ -688,6 +688,56 @@ priv fn dispatch_line(
         }
         return false
     }
+    if cmd == "claim" {
+        wait_worker_idle(mut worker_busy, stop_flag, done_ch, true)
+        if !position_valid {
+            let _ = write_out_line("ecep_error invalid_position\n")
+            return false
+        }
+        // claim <move> <horizon> <take|promote|noqueens|draw> [square ...]
+        let out = std.bytes.Bytes.with_capacity(256)
+        if tokens.len() < 4 {
+            out.push_str("ecep_error invalid_arguments")
+        } else {
+            let horizon: u64 = parse_u64_opt(tokens[2]) ?? 0
+            let kind: u8 = if tokens[3] == "take" { regicide.core.claims.TAKE }
+                else if tokens[3] == "promote" { regicide.core.claims.PROMOTE }
+                else if tokens[3] == "noqueens" { regicide.core.claims.NOQUEENS }
+                else if tokens[3] == "draw" { regicide.core.claims.DRAW }
+                else { 255 }
+            let marks: u64 = 0
+            let bad = kind == 255
+            for i in 4..tokens.len() {
+                let raw: [u8] = tokens[i]
+                if raw.len() == 2 && raw[0] >= 'a' && raw[0] <= 'h' && raw[1] >= '1' && raw[1] <= '8' {
+                    marks = marks | (1u64 << (((raw[1] - '1').to_u64() * 8) + (raw[0] - 'a').to_u64()))
+                } else {
+                    bad = true
+                }
+            }
+            if bad {
+                out.push_str("ecep_error invalid_arguments")
+            } else {
+                match regicide.core.claims.prove_claim(board, tables, tokens[1], kind, horizon.to_u32(), marks, regicide.core.claims.DEFAULT_NODE_CAP) {
+                    regicide.core.claims.ClaimOutcome.Proved { json } => {
+                        out.push_str("ecep_claim ")
+                        out.push_str(json)
+                    },
+                    regicide.core.claims.ClaimOutcome.NoClaim { reason } => {
+                        out.push_str("ecep_no_claim ")
+                        out.push_str(reason)
+                    },
+                    regicide.core.claims.ClaimOutcome.Error { reason } => {
+                        out.push_str("ecep_error ")
+                        out.push_str(reason)
+                    },
+                }
+            }
+        }
+        out.push_byte('\n')
+        let _ = write_out_line(std.bytes.Bytes.into_str(move out) ?? "ecep_error format_failed\n")
+        return false
+    }
     if cmd == "threat" {
         wait_worker_idle(mut worker_busy, stop_flag, done_ch, true)
         if !position_valid {

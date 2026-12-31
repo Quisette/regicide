@@ -1,0 +1,318 @@
+namespace regicide.core.claims
+
+// Forced claims beyond material held and mate (`ecep-claim-2`): take a named man, promote a named pawn, leave no queens, force a draw.
+// A certificate is a strategy tree: {"o": every legal reply}, {"s": move, "c": sub} for the claimant, {"end": ...} for a leaf.
+// The claimant plays the root move (ply 1); the horizon is even, so the opponent has the last word.
+
+pub const DEFAULT_NODE_CAP: u64 = 2_000_000
+pub const MAX_NODE_CAP: u64 = 5_000_000
+pub const TAKE: u8 = 0
+pub const PROMOTE: u8 = 1
+pub const NOQUEENS: u8 = 2
+pub const DRAW: u8 = 3
+const DARK_SQUARES: u64 = 0xAA55AA55AA55AA55
+
+pub enum ClaimOutcome {
+    Proved { json: str }
+    NoClaim { reason: str }
+    Error { reason: str }
+}
+
+/// kind: 0 claimant's choice, 1 all replies, 2 horizon, 3 game over, 4 repetition.
+struct ClaimNode {
+    pub kind: u8
+    pub uci: str
+    pub child: u64
+    pub edges: Vec<regicide.core.certificate.OEdge>
+}
+
+@derive(Copy)
+priv struct Ctx {
+    pub kind: u8
+    pub horizon: u32
+    pub side: u8
+    pub base: i32
+    pub cap: u64
+    pub nodes: u64
+    pub cap_reached: bool
+}
+
+priv fn bit(sq: u64) -> u64 {
+    1u64 << sq
+}
+
+priv fn push_node(mut nodes: Vec<ClaimNode>, kind: u8, move uci: str, child: u64, move edges: Vec<regicide.core.certificate.OEdge>) -> u64 {
+    let idx = nodes.len()
+    nodes.push(ClaimNode { kind, uci, child, edges })
+    idx
+}
+
+priv fn leaf(mut nodes: Vec<ClaimNode>, kind: u8) -> u64 {
+    push_node(mut nodes, kind, "", 0, Vec.with_capacity(0))
+}
+
+/// Where the marked men are after `mv` (read before it is made), and whether a marked man was captured by it.
+priv fn follow(b: regicide.core.board.Board, mv: u32, marks: u64) -> (u64, bool) {
+    let from = regicide.core.types.move_from(mv).to_u64()
+    let to = regicide.core.types.move_to(mv).to_u64()
+    let flags = regicide.core.types.move_flags(mv)
+    let next = marks
+    let hit = false
+    if regicide.core.types.move_is_capture(mv) {
+        let at = if flags == regicide.core.types.FLAG_EP_CAPTURE {
+            if b.side == regicide.core.types.WHITE { to - 8 } else { to + 8 }
+        } else {
+            to
+        }
+        if (next & bit(at)) != 0 {
+            hit = true
+            next = next ^ bit(at)
+        }
+    }
+    if (next & bit(from)) != 0 {
+        next = (next ^ bit(from)) | bit(to)
+    }
+    if flags == regicide.core.types.FLAG_KING_CASTLE || flags == regicide.core.types.FLAG_QUEEN_CASTLE {
+        let row = from - (from % 8)
+        let rook_from = if flags == regicide.core.types.FLAG_KING_CASTLE { row + 7 } else { row }
+        let rook_to = if flags == regicide.core.types.FLAG_KING_CASTLE { row + 5 } else { row + 3 }
+        if (next & bit(rook_from)) != 0 {
+            next = (next ^ bit(rook_from)) | bit(rook_to)
+        }
+    }
+    (next, hit)
+}
+
+/// Neither side can ever mate (the same rule as python-chess `is_insufficient_material`).
+priv fn side_cannot_mate(b: regicide.core.board.Board, side: u64) -> bool {
+    let us = side * 6
+    let them = (1 - side) * 6
+    if (b.pieces[us] | b.pieces[us + 3] | b.pieces[us + 4]) != 0 {
+        return false
+    }
+    if b.pieces[us + 1] != 0 {
+        let own = b.occ[side].popcount()
+        let other = b.pieces[them] | b.pieces[them + 1] | b.pieces[them + 2] | b.pieces[them + 3]
+        return own <= 2 && other == 0
+    }
+    if b.pieces[us + 2] != 0 {
+        let bishops = b.pieces[2] | b.pieces[8]
+        let same = (bishops & DARK_SQUARES) == 0 || (bishops & DARK_SQUARES) == bishops
+        return same && (b.pieces[0] | b.pieces[6] | b.pieces[1] | b.pieces[7]) == 0
+    }
+    true
+}
+
+priv fn holds_at_horizon(b: regicide.core.board.Board, ctx: Ctx, marks: u64, taken: bool) -> bool {
+    let d = regicide.core.certificate.material_balance(b, ctx.side) - ctx.base
+    if ctx.kind == TAKE {
+        return taken && d >= 1
+    }
+    if ctx.kind == PROMOTE {
+        let us = ctx.side.to_u64() * 6
+        let men = b.pieces[us + 1] | b.pieces[us + 2] | b.pieces[us + 3] | b.pieces[us + 4]
+        return (men & marks) != 0 && d >= 0
+    }
+    if ctx.kind == NOQUEENS {
+        return (b.pieces[4] | b.pieces[10]) == 0 && d >= 0
+    }
+    false
+}
+
+priv fn gives_check_or_stalemate(mut b: regicide.core.board.Board, t: regicide.core.board.Tables, mv: u32) -> bool {
+    b.make_move(t, mv)
+    let out = if b.in_check(t) {
+        true
+    } else {
+        let list = regicide.core.types.MoveList.new()
+        regicide.core.movegen.gen_legal(b, t, mut list)
+        list.count == 0
+    }
+    b.unmake_move()
+    out
+}
+
+priv fn search(
+    mut b: regicide.core.board.Board,
+    t: regicide.core.board.Tables,
+    ply: u32,
+    marks: u64,
+    taken: bool,
+    mut seen: Vec<u64>,
+    mut ctx: Ctx,
+    mut nodes: Vec<ClaimNode>
+) -> Option<u64> {
+    ctx.nodes += 1
+    if ctx.nodes > ctx.cap {
+        ctx.cap_reached = true
+        return .None
+    }
+    let list = regicide.core.types.MoveList.new()
+    regicide.core.movegen.gen_legal(b, t, mut list)
+    if list.count == 0 {
+        let good = if b.in_check(t) { b.side != ctx.side && ctx.kind != DRAW } else { ctx.kind == DRAW }
+        if good {
+            return .Some(leaf(mut nodes, 3))
+        }
+        return .None
+    }
+    if ctx.kind == DRAW {
+        if side_cannot_mate(b, 0) && side_cannot_mate(b, 1) {
+            return .Some(leaf(mut nodes, 3))
+        }
+        for i in 0..seen.len() {
+            if seen[i] == b.hash {
+                return .Some(leaf(mut nodes, 4))
+            }
+        }
+        if ply >= ctx.horizon {
+            return .None
+        }
+    } else if ply >= ctx.horizon {
+        if holds_at_horizon(b, ctx, marks, taken) {
+            return .Some(leaf(mut nodes, 2))
+        }
+        return .None
+    }
+
+    let mine = b.side == ctx.side
+    let seen_len = seen.len()
+    if ctx.kind == DRAW {
+        seen.push(b.hash)
+    }
+    let edges: Vec<regicide.core.certificate.OEdge> = Vec.with_capacity(if mine { 0 } else { list.count })
+    let saved = nodes.len()
+    // Two passes: captures, promotions and the claimant's checks first (they cut off and prove soonest), then the rest.
+    for pass in 0..2 {
+        for i in 0..list.count {
+            if ctx.cap_reached {
+                nodes.truncate(saved)
+                seen.truncate(seen_len)
+                return .None
+            }
+            let mv = list.moves[i]
+            let loud = regicide.core.types.move_is_capture(mv) || regicide.core.types.move_is_promo(mv)
+                || (mine && gives_check_or_stalemate(mut b, t, mv))
+            if loud != (pass == 0) {
+                continue
+            }
+            if mine && ctx.kind == DRAW && !gives_check_or_stalemate(mut b, t, mv) {
+                continue
+            }
+            let (next, hit) = follow(b, mv, marks)
+            let now_taken = taken || (hit && mine)
+            let before = nodes.len()
+            b.make_move(t, mv)
+            let sub = search(mut b, t, ply + 1, next, now_taken, mut seen, mut ctx, mut nodes)
+            b.unmake_move()
+            if sub is .Some(cidx) {
+                if mine {
+                    seen.truncate(seen_len)
+                    return .Some(push_node(mut nodes, 0, regicide.core.types.move_to_uci(mv), cidx, Vec.with_capacity(0)))
+                }
+                edges.push(regicide.core.certificate.OEdge { uci: regicide.core.types.move_to_uci(mv), child: cidx })
+            } else {
+                nodes.truncate(before)
+                if !mine {
+                    nodes.truncate(saved)
+                    seen.truncate(seen_len)
+                    return .None
+                }
+            }
+        }
+    }
+    seen.truncate(seen_len)
+    if mine {
+        return .None
+    }
+    .Some(push_node(mut nodes, 1, "", 0, edges))
+}
+
+priv fn push_tree(nodes: Vec<ClaimNode>, idx: u64, mut out: std.bytes.Bytes) {
+    let kind = nodes[idx].kind
+    if kind == 0 {
+        out.push_str("{\"s\":\"")
+        out.push_str(nodes[idx].uci)
+        out.push_str("\",\"c\":")
+        push_tree(nodes, nodes[idx].child, mut out)
+        out.push_byte('}')
+    } else if kind == 1 {
+        out.push_str("{\"o\":[")
+        for i in 0..nodes[idx].edges.len() {
+            if i > 0 {
+                out.push_byte(',')
+            }
+            out.push_str("[\"")
+            out.push_str(nodes[idx].edges[i].uci)
+            out.push_str("\",")
+            push_tree(nodes, nodes[idx].edges[i].child, mut out)
+            out.push_byte(']')
+        }
+        out.push_str("]}")
+    } else if kind == 2 {
+        out.push_str("{\"end\":\"horizon\"}")
+    } else if kind == 3 {
+        out.push_str("{\"end\":\"over\"}")
+    } else {
+        out.push_str("{\"end\":\"repeat\"}")
+    }
+}
+
+/// `marks`: bit per square of the named men, on the board after the root move.
+pub fn prove_claim(
+    board: regicide.core.board.Board,
+    t: regicide.core.board.Tables,
+    move_uci: str,
+    kind: u8,
+    horizon: u32,
+    marks: u64,
+    node_cap: u64
+) -> ClaimOutcome {
+    if !(horizon == 2 || horizon == 4 || horizon == 6 || horizon == 8 || horizon == 10) {
+        return ClaimOutcome.Error { reason: "invalid_horizon" }
+    }
+    let parsed = regicide.core.movegen.parse_uci_move(board, t, move_uci)
+    let .Some(mv) = parsed else {
+        return ClaimOutcome.Error { reason: "illegal_move" }
+    }
+    let b = board.clone()
+    let side = b.side
+    let base = regicide.core.certificate.material_balance(b, side)
+    let cap = if node_cap > MAX_NODE_CAP { MAX_NODE_CAP } else { node_cap }
+    let ctx = Ctx { kind, horizon, side, base, cap, nodes: 0, cap_reached: false }
+    b.make_move(t, mv)
+    let them = regicide.core.types.flip_color(side).to_u64()
+    if kind == TAKE {
+        let takeable = b.occ[them] ^ (b.occ[them] & b.pieces[them * 6 + 5])
+        if marks == 0 || (marks & takeable) != marks {
+            return ClaimOutcome.Error { reason: "no_enemy_man" }
+        }
+    }
+    if kind == PROMOTE {
+        let pawns = b.pieces[side.to_u64() * 6]
+        let new_man = regicide.core.types.move_is_promo(mv) && marks == bit(regicide.core.types.move_to(mv).to_u64())
+        if marks.popcount() != 1 || ((marks & pawns) != marks && !new_man) {
+            return ClaimOutcome.Error { reason: "no_pawn" }
+        }
+    }
+    if kind == DRAW && !b.in_check(t) {
+        let list = regicide.core.types.MoveList.new()
+        regicide.core.movegen.gen_legal(b, t, mut list)
+        if list.count != 0 {
+            return ClaimOutcome.Error { reason: "not_a_check" }
+        }
+    }
+    let nodes: Vec<ClaimNode> = Vec.with_capacity(64)
+    let seen: Vec<u64> = Vec.with_capacity(16)
+    let (start, _) = follow(board, mv, 0)
+    let res = search(mut b, t, 1, marks | start, false, mut seen, mut ctx, mut nodes)
+    if ctx.cap_reached {
+        return ClaimOutcome.NoClaim { reason: "cap_reached" }
+    }
+    let .Some(root) = res else {
+        return ClaimOutcome.NoClaim { reason: "none" }
+    }
+    let out = std.bytes.Bytes.with_capacity(512)
+    push_tree(nodes, root, mut out)
+    ClaimOutcome.Proved { json: std.bytes.Bytes.into_str(move out) ?? "" }
+}
