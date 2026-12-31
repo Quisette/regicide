@@ -688,7 +688,10 @@ priv fn dispatch_line(
         }
         return false
     }
-    if cmd == "claim" || cmd == "refute" {
+    // `refute <move> <horizon> <take|promote|noqueens|draw> ...` answers a claim; `refute <move> <horizon> <value>` (below) a material certificate.
+    let claim_refute = cmd == "refute" && tokens.len() >= 4
+        && (tokens[3] == "take" || tokens[3] == "promote" || tokens[3] == "noqueens" || tokens[3] == "draw")
+    if cmd == "claim" || claim_refute {
         wait_worker_idle(mut worker_busy, stop_flag, done_ch, true)
         if !position_valid {
             let _ = write_out_line("ecep_error invalid_position\n")
