@@ -556,6 +556,19 @@ pub fn format_certificate_json(
 
 /// Produce a native `ecep-certificate-3` record (or `NoCertificate` / `Error`) for
 /// `material_held_after_move` at `(board, move_uci, horizon)` with `node_cap`.
+/// Whether `move_uci` is proved to hold at least `v` points, for a value between two ladder rungs (the Python checker's `declared_forced.exact`).
+/// Ask only after `prove_certificate` has certified the move: the root is then legal and not terminal.
+pub fn proves_value(board: regicide.core.board.Board, t: regicide.core.board.Tables, move_uci: str, horizon_raw: u64, v: i32, node_cap_raw: u64) -> bool {
+    if !is_valid_horizon(horizon_raw) || v < MIN_VALUE || v > MAX_VALUE {
+        return false
+    }
+    let .Some(root_mv) = regicide.core.movegen.parse_uci_move(board, t, move_uci) else {
+        return false
+    }
+    let (tree, _) = prove_rung(board, t, root_mv, horizon_raw.to_u32(), CertValue.Pawns { v }, clamp_node_cap(node_cap_raw))
+    tree is .Some(_)
+}
+
 pub fn prove_certificate(
     board: regicide.core.board.Board,
     t: regicide.core.board.Tables,

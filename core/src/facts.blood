@@ -9,6 +9,7 @@ namespace regicide.core.facts
 
 const MATE: i32 = 100
 const NONE: i32 = -1
+const EXACT_CAP: u64 = 100_000
 
 priv fn bit(sq: u64) -> u64 {
     1u64 << sq
@@ -197,8 +198,18 @@ priv fn fact(mut b: regicide.core.board.Board, t: regicide.core.board.Tables, ar
         let .Some((c, k)) = man_at(b, a) else {
             return .Some(false)
         }
+        // "?": the test named no piece (or colour); on an occupied square it then cannot be read ("not piece_on d4" asks for an empty square)
+        if args[2] == "?" {
+            return .None
+        }
+        if k != piece_kind(args[2]) {
+            return .Some(false)
+        }
+        if args[3] == "?" {
+            return .None
+        }
         let want: u64 = if args[3] == "white" { 0 } else { 1 }
-        return .Some(k == piece_kind(args[2]) && c == want)
+        return .Some(c == want)
     }
     if kind == "isolated" || kind == "passed" {
         let .Some((c, k)) = man_at(b, a) else {
@@ -377,7 +388,7 @@ priv fn wins_or_mates(board: regicide.core.board.Board, t: regicide.core.board.T
             return true
         }
         if need is .Some(n) {
-            if v + gained >= n && n >= 1 {
+            if n >= 1 && (v + gained >= n || regicide.core.certificate.proves_value(claimant_board, t, last, k * 2, n - gained, EXACT_CAP)) {
                 return true
             }
         }
@@ -507,7 +518,8 @@ priv fn outcome(board: regicide.core.board.Board, t: regicide.core.board.Tables,
             if v == NONE {
                 continue
             }
-            if v == MATE || (!mate_only && v >= 1 && v + banked >= gain) {
+            if v == MATE || (!mate_only && v >= 1 && (v + banked >= gain
+                    || regicide.core.certificate.proves_value(position, t, moves[i], depth, gain - banked, EXACT_CAP))) {
                 return true
             }
         }

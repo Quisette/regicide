@@ -30,6 +30,8 @@ test "board statements read the position after or before the move" {
     assert !check_statement(b, t, "a1a8", words_of("legal line e8d8"))
     assert !check_statement(b, t, "a1a8", words_of("legal"))
     assert !check_statement(b, t, "a1a8", words_of("unknown not"))
+    assert check_statement(b, t, "a1a8", words_of("piece_on d4 ? ? not"))
+    assert !check_statement(b, t, "a1a8", words_of("piece_on a8 ? ? not"))
 }
 
 test "a pin needs the king, a better man, or a loose man behind" {
@@ -49,4 +51,14 @@ test "search statements are settled by certificates" {
     let free = regicide.core.board.Board.from_fen("4k3/8/8/3q4/8/8/8/3RK3 w - - 0 1", t)?
     assert check_statement(free, t, "d1d5", words_of("wins 5"))
     assert !check_statement(free, t, "e1e2", words_of("wins 1"))
+}
+
+test "a value between two rungs, and a reply written like the played move" {
+    let t = regicide.core.board.Tables.new()
+    let between = regicide.core.board.Board.from_fen("rn2kb1r/ppp1qppp/5n2/4p3/2B1P3/1QN5/PPP2PPP/R1B1K2R b KQkq - 5 8", t)?
+    assert check_statement(between, t, "c7c6", words_of("wins 5 line c7c6 b3b7 e7b7"))
+    assert !check_statement(between, t, "c7c6", words_of("wins 9 line c7c6 b3b7 e7b7"))
+    let same = regicide.core.board.Board.from_fen("3r2k1/3p4/8/8/8/8/8/3R2K1 w - - 0 1", t)?
+    assert check_statement(same, t, "d1d7", words_of("wins 3 line d8d7"))
+    assert check_statement(same, t, "d1d7", words_of("piece_on d7 rook black line d8d7"))
 }
